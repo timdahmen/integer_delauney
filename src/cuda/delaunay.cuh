@@ -354,6 +354,10 @@ private:
     // max_seed): the sorts are not in place, and every user finishes with the
     // buffer before the next one starts.
     void*    d_sort_alt_ = nullptr;
+    // Answers of in_circumsphere() and locate(), one chunk of at most max_seeds queries.
+    double*  d_query_t_ = nullptr;
+    uint8_t* d_query_mask_ = nullptr;
+    int32_t* d_query_tid_ = nullptr;
     int32_t* d_num_sel_ = nullptr;     // (1) a count written by a CUB call or a counting kernel
     mutable CubTemp cub_edge_sort_, cub_edge_unique_, cub_score_sort_, cub_mid_sort_,
                     cub_mid_unique_, cub_stale_select_, cub_remap_scan_, cub_csr_sort_,

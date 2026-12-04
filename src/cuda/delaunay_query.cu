@@ -198,10 +198,9 @@ void Delaunay::in_circumsphere(const std::vector<int32_t>& qx,
     int32_t* d_qy = d_seed_stage_ + max_seeds_;
     const int chunk = max_seeds_;
 
-    const int cap = std::min(n, chunk);
-    DeviceBuffer<double>  d_qt(cap);
-    DeviceBuffer<uint8_t> d_m(cap);
-    DeviceBuffer<int32_t> d_t(cap);
+    double*  d_qt = d_query_t_;
+    uint8_t* d_m = d_query_mask_;
+    int32_t* d_t = d_query_tid_;
 
     for (int off = 0; off < n; off += chunk) {
         const int k = std::min(chunk, n - off);
@@ -246,7 +245,7 @@ void Delaunay::locate(const std::vector<int32_t>& qx,
     int32_t* d_qy = d_seed_stage_ + max_seeds_;
     const int chunk = max_seeds_;
 
-    DeviceBuffer<int32_t> d_out(std::min(n, chunk));
+    int32_t* d_out = d_query_tid_;
 
     for (int off = 0; off < n; off += chunk) {
         const int k = std::min(chunk, n - off);

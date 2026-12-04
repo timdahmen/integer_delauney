@@ -138,6 +138,9 @@ Delaunay::Delaunay(int width, int height, int max_seeds,
         CUDA_CHECK(cudaMalloc(&d_mid_count_,    1                      * sizeof(int32_t)));
         CUDA_CHECK(cudaMalloc(&d_prior_dist_,   (size_t)max_seeds      * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_sort_alt_,     (size_t)max_seeds * 12 * sizeof(int64_t)));
+        CUDA_CHECK(cudaMalloc(&d_query_t_,      (size_t)max_seeds      * sizeof(double)));
+        CUDA_CHECK(cudaMalloc(&d_query_mask_,   (size_t)max_seeds      * sizeof(uint8_t)));
+        CUDA_CHECK(cudaMalloc(&d_query_tid_,    (size_t)max_seeds      * sizeof(int32_t)));
         CUDA_CHECK(cudaMalloc(&d_num_sel_,      1                      * sizeof(int32_t)));
         CUDA_CHECK(cudaMemset(d_dead_, 0,       (size_t)max_seeds * 4  * sizeof(uint8_t)));
         // Three edge keys per triangle, over the same triangle bound as d_stale_.
@@ -217,6 +220,7 @@ void Delaunay::free_device_buffers_() noexcept
     CUDA_CHECK_NOTHROW(cudaFree(d_mid_keys_)); CUDA_CHECK_NOTHROW(cudaFree(d_mid_count_));
     CUDA_CHECK_NOTHROW(cudaFree(d_prior_dist_));
     CUDA_CHECK_NOTHROW(cudaFree(d_sort_alt_)); CUDA_CHECK_NOTHROW(cudaFree(d_num_sel_));
+    CUDA_CHECK_NOTHROW(cudaFree(d_query_t_)); CUDA_CHECK_NOTHROW(cudaFree(d_query_mask_)); CUDA_CHECK_NOTHROW(cudaFree(d_query_tid_));
     for (CubTemp* t : {&cub_edge_sort_, &cub_edge_unique_, &cub_score_sort_, &cub_mid_sort_,
                        &cub_mid_unique_, &cub_stale_select_, &cub_remap_scan_, &cub_csr_sort_,
                        &cub_raw_sort_, &cub_raw_unique_, &cub_new_scan_, &cub_mask_sum_})
@@ -239,6 +243,7 @@ void Delaunay::free_device_buffers_() noexcept
     d_scores_ = nullptr;
     d_sort_alt_ = nullptr;
     d_num_sel_ = nullptr;
+    d_query_t_ = nullptr; d_query_mask_ = nullptr; d_query_tid_ = nullptr;
     d_score_keys_ = nullptr;
     d_mid_keys_ = nullptr;
     d_mid_count_ = d_updated_flag_ = d_mask_ = nullptr;
