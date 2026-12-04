@@ -9,22 +9,19 @@
 // rather than paying for it per insert. See delaunay.cuh for the fuller
 // rationale on both counts.
 #include "delaunay.cuh"
+#include "cub_scratch.cuh"
 #include "triangle_detect.cuh"
 #include "triangle_csr.cuh"
 #include "phase_timer.cuh"
 #include "cuda_check.cuh"
 
 #include <cuda_runtime.h>
-#include <thrust/device_ptr.h>
-#include <thrust/sort.h>
-#include <thrust/unique.h>
-#include <thrust/copy.h>
-#include <thrust/execution_policy.h>
-#include <thrust/iterator/counting_iterator.h>
-#include <thrust/iterator/transform_iterator.h>
-#include <thrust/scan.h>
-#include <thrust/reduce.h>
-#include <thrust/binary_search.h>
+#include <cub/device/device_merge_sort.cuh>
+#include <cub/device/device_radix_sort.cuh>
+#include <cub/device/device_reduce.cuh>
+#include <cub/device/device_scan.cuh>
+#include <cub/device/device_select.cuh>
+#include <cuda/iterator>
 
 #include <cstdint>
 #include <utility>
@@ -203,7 +200,7 @@ void mark_new_candidates_kernel(
 // rank[i], after the caller's in-place exclusive scan over
 // mark_new_candidates_kernel's output, holds candidate i's count of new
 // candidates before it in array order -- the same order detect_and_dedup_'s
-// thrust::unique already sorted candidates into (by vertex triplet), so a
+// the sort in detect_and_dedup_ already ordered candidates into (by vertex triplet), so a
 // genuinely new candidate's tid is tid_base + rank[i]. Tid assignment must
 // stay deterministic in this array order: insert_deferred()+finalise() has
 // to assign the same tids insert() would for the same seeds, regardless of
@@ -235,6 +232,29 @@ void append_triangles_kernel(
     registry[new_tid] = r;
     dead[new_tid] = 0;
     centroid_index[key] = new_tid;
+}
+
+// Total of an exclusive scan: its last entry plus the last flag it scanned.
+__global__
+void scan_total_kernel(const int32_t* __restrict__ flags, const int32_t* __restrict__ scan,
+                       int n, int32_t* __restrict__ total)
+{
+    *total = scan[n - 1] + flags[n - 1];
+}
+
+// d_csr_ptr_[s] = the first position of the sorted seed keys that is >= s.
+__global__
+void csr_row_start_kernel(const int32_t* __restrict__ sorted_seed, int n_pairs,
+                          int n_rows, int32_t* __restrict__ ptr)
+{
+    int s = blockIdx.x * blockDim.x + threadIdx.x;
+    if (s >= n_rows) return;
+    int lo = 0, hi = n_pairs;
+    while (lo < hi) {
+        int mid = (lo + hi) >> 1;
+        if (sorted_seed[mid] < s) lo = mid + 1; else hi = mid;
+    }
+    ptr[s] = lo;
 }
 
 // compact_registry_'s per-tid live flag, used both to scan (new dense tid =
@@ -345,11 +365,14 @@ void Delaunay::download_registry_(std::vector<RawTriangle>& tris,
 int Delaunay::compact_stale_tids_(int old_count)
 {
     if (old_count == 0) return 0;
-    thrust::counting_iterator<int32_t> begin(0), end(old_count);
-    thrust::device_ptr<int32_t> out(d_stale_tids_);
     IsStaleAndLive pred{d_stale_, d_dead_};
-    auto out_end = thrust::copy_if(thrust::device, begin, end, out, pred);
-    return (int)(out_end - out);
+    cub_run(cub_stale_select_, [&](void* t, size_t& b, int64_t n) {
+        return cub::DeviceSelect::If(t, b, cuda::counting_iterator<int32_t>(0),
+                                     d_stale_tids_, d_num_sel_, n, pred);
+    }, old_count);
+    int32_t count = 0;
+    CUDA_CHECK(cudaMemcpy(&count, d_num_sel_, sizeof(int32_t), cudaMemcpyDeviceToHost));
+    return (int)count;
 }
 
 //: Compact once the retired slots outnumber the live ones, or the slot count
@@ -371,13 +394,12 @@ void Delaunay::compact_registry_()
     // Exclusive scan of "is this slot live" gives each survivor's new dense
     // tid directly -- that already *is* the remap array's content for live
     // slots; finalize_remap_kernel fills in TID_DELETED for the rest.
-    thrust::counting_iterator<int32_t> cbegin(0), cend(old_count);
     IsLive is_live{d_dead_};
-    thrust::device_ptr<int32_t> scan_out(d_remap_);
-    thrust::exclusive_scan(thrust::device,
-        thrust::make_transform_iterator(cbegin, is_live),
-        thrust::make_transform_iterator(cend, is_live),
-        scan_out);
+    cub_run(cub_remap_scan_, [&](void* t, size_t& b, int64_t n) {
+        return cub::DeviceScan::ExclusiveSum(
+            t, b, cuda::make_transform_iterator(cuda::counting_iterator<int32_t>(0), is_live),
+            d_remap_, n);
+    }, old_count);
     finalize_remap_kernel<<<(old_count + 255) / 256, 256>>>(d_remap_, d_dead_, old_count);
     CUDA_CHECK_LAST_ERROR();
 
@@ -449,19 +471,24 @@ void Delaunay::rebuild_csr_and_upload_()
     // Sorting d_csr_idx_'s tids by d_csr_pair_seed_'s keys groups every
     // seed's triangles together, in place: d_csr_idx_ becomes the CSR's
     // index array directly.
-    thrust::device_ptr<int32_t> seed_keys(d_csr_pair_seed_);
-    thrust::device_ptr<int32_t> tid_vals(d_csr_idx_);
-    thrust::sort_by_key(thrust::device, seed_keys, seed_keys + (size_t)n_tri * 3, tid_vals);
+    const int64_t n_pairs = (int64_t)n_tri * 3;
+    int32_t* d_alt_keys = static_cast<int32_t*>(d_sort_alt_);
+    int32_t* d_alt_vals = d_alt_keys + (size_t)max_seeds_ * 12;
+    cub_run(cub_csr_sort_, [&](void* t, size_t& b, int64_t n) {
+        return cub::DeviceRadixSort::SortPairs(
+            t, b, d_csr_pair_seed_, d_alt_keys, d_csr_idx_, d_alt_vals, n, 0, 32);
+    }, n_pairs);
+    CUDA_CHECK(cudaMemcpy(d_csr_idx_, d_alt_vals, (size_t)n_pairs * sizeof(int32_t),
+               cudaMemcpyDeviceToDevice));
 
     // d_csr_ptr_[s] = the sorted array's first position with seed id >= s,
     // for s in [0, N_] -- exactly the CSR row-start array, since the sort
     // above already grouped equal seed ids contiguously. Dead slots'
     // sentinel-tagged pairs sort past every s < N_, so d_csr_ptr_[N_] is the
     // boundary past which nothing valid is ever read.
-    thrust::counting_iterator<int32_t> search_begin(0);
-    thrust::device_ptr<int32_t> csr_ptr_out(d_csr_ptr_);
-    thrust::lower_bound(thrust::device, seed_keys, seed_keys + (size_t)n_tri * 3,
-                        search_begin, search_begin + (N_ + 1), csr_ptr_out);
+    csr_row_start_kernel<<<(N_ + 1 + 255) / 256, 256>>>(
+        d_alt_keys, (int)n_pairs, N_ + 1, d_csr_ptr_);
+    CUDA_CHECK_LAST_ERROR();
 }
 
 // ---------------------------------------------------------------------------
@@ -489,15 +516,25 @@ int Delaunay::detect_and_dedup_(const int32_t* mask, float* detect_ms, float* de
     CUDA_CHECK(cudaMemcpy(&raw_count, d_counter, sizeof(int32_t), cudaMemcpyDeviceToHost));
     timer.mark(1);
 
-    thrust::device_ptr<RawTriangle> d_ptr(d_raw);
     timer.mark(2);
-    thrust::sort(d_ptr, d_ptr + raw_count, RawLess{});
-    auto new_end = thrust::unique(d_ptr, d_ptr + raw_count, RawEqual{});
+    int new_count = 0;
+    if (raw_count > 0) {
+        RawTriangle* d_uniq = static_cast<RawTriangle*>(d_raw_buf_compact_);
+        cub_run(cub_raw_sort_, [&](void* t, size_t& b, int64_t n) {
+            return cub::DeviceMergeSort::SortKeys(t, b, d_raw, (int)n, RawLess{});
+        }, raw_count);
+        cub_run(cub_raw_unique_, [&](void* t, size_t& b, int64_t n) {
+            return cub::DeviceSelect::Unique(t, b, d_raw, d_uniq, d_num_sel_, n, RawEqual{});
+        }, raw_count);
+        CUDA_CHECK(cudaMemcpy(&new_count, d_num_sel_, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(d_raw, d_uniq, (size_t)new_count * sizeof(RawTriangle),
+                   cudaMemcpyDeviceToDevice));
+    }
     timer.mark(3);
 
     if (detect_ms) *detect_ms = timer.elapsed_ms(0, 1);
     if (dedup_ms)  *dedup_ms  = timer.elapsed_ms(2, 3);
-    return (int)(new_end - d_ptr);
+    return new_count;
 }
 
 // ---------------------------------------------------------------------------
@@ -587,24 +624,28 @@ void Delaunay::partial_topology_(float* det_ms, float* dedup_ms)
     // already carry -- a retired triangle that is still valid geometry takes
     // a fresh slot here. The identity check, tid ranking and registry write
     // all happen in the two kernels below; n_appended is the one value that
-    // comes back to the host, from thrust::reduce.
+    // comes back to the host, from the scan's total.
     if (n_new > 0) {
         mark_new_candidates_kernel<<<(n_new + 255) / 256, 256>>>(
             d_centroid_index_, d_raw, n_new, d_sx_, d_sy_, centroid_index_w_,
             d_new_rank_);
         CUDA_CHECK_LAST_ERROR();
 
-        thrust::device_ptr<int32_t> rank(d_new_rank_);
-        const int32_t n_appended = thrust::reduce(thrust::device, rank, rank + n_new, 0);
-        // In-place: rank[i] becomes "how many new candidates before i", the
-        // same order append_triangles_kernel re-derives from centroid_index,
-        // so a stale 1/0 flag is never read after this point.
-        thrust::exclusive_scan(thrust::device, rank, rank + n_new, rank);
+        // rank[i] becomes "how many new candidates before i", the same order
+        // append_triangles_kernel re-derives from centroid_index.
+        int32_t* d_rank = static_cast<int32_t*>(d_sort_alt_);
+        cub_run(cub_new_scan_, [&](void* t, size_t& b, int64_t n) {
+            return cub::DeviceScan::ExclusiveSum(t, b, d_new_rank_, d_rank, n);
+        }, n_new);
+        scan_total_kernel<<<1, 1>>>(d_new_rank_, d_rank, n_new, d_num_sel_);
+        CUDA_CHECK_LAST_ERROR();
+        int32_t n_appended = 0;
+        CUDA_CHECK(cudaMemcpy(&n_appended, d_num_sel_, sizeof(int32_t), cudaMemcpyDeviceToHost));
 
         if (n_appended > 0) {
             append_triangles_kernel<<<(n_new + 255) / 256, 256>>>(
                 static_cast<RawTriangle*>(d_raw_buf_), d_dead_, d_centroid_index_,
-                d_new_rank_, next_tid_host_, d_raw, n_new, d_sx_, d_sy_, centroid_index_w_);
+                d_rank, next_tid_host_, d_raw, n_new, d_sx_, d_sy_, centroid_index_w_);
             CUDA_CHECK_LAST_ERROR();
         }
         n_live_ += n_appended;
@@ -624,4 +665,40 @@ void Delaunay::partial_topology_(float* det_ms, float* dedup_ms)
     // Amortised: holes are cheap to carry but not free to carry forever, and
     // the device buffers are sized for a bounded slot count.
     if (should_compact_()) compact_registry_();
+}
+
+void Delaunay::reserve_topology_scratch_()
+{
+    const int64_t max_tris = (int64_t)max_seeds_ * 4;
+    const int64_t max_raw = (int64_t)max_raw_triangles(W_det_, H_det_);
+    const int64_t max_pairs = (int64_t)max_seeds_ * 12;
+    RawTriangle* d_raw = static_cast<RawTriangle*>(d_detect_buf_);
+    RawTriangle* d_uniq = static_cast<RawTriangle*>(d_raw_buf_compact_);
+    int32_t* d_alt = static_cast<int32_t*>(d_sort_alt_);
+
+    cub_reserve(cub_stale_select_, [&](void* t, size_t& b, int64_t n) {
+        return cub::DeviceSelect::If(t, b, cuda::counting_iterator<int32_t>(0), d_stale_tids_,
+                                     d_num_sel_, n, IsStaleAndLive{d_stale_, d_dead_});
+    }, max_tris);
+    cub_reserve(cub_remap_scan_, [&](void* t, size_t& b, int64_t n) {
+        return cub::DeviceScan::ExclusiveSum(
+            t, b, cuda::make_transform_iterator(cuda::counting_iterator<int32_t>(0), IsLive{d_dead_}),
+            d_remap_, n);
+    }, max_tris);
+    cub_reserve(cub_csr_sort_, [&](void* t, size_t& b, int64_t n) {
+        return cub::DeviceRadixSort::SortPairs(t, b, d_csr_pair_seed_, d_alt, d_csr_idx_,
+                                               d_alt + max_pairs, n, 0, 32);
+    }, max_pairs);
+    cub_reserve(cub_raw_sort_, [&](void* t, size_t& b, int64_t n) {
+        return cub::DeviceMergeSort::SortKeys(t, b, d_raw, (int)n, RawLess{});
+    }, max_raw);
+    cub_reserve(cub_raw_unique_, [&](void* t, size_t& b, int64_t n) {
+        return cub::DeviceSelect::Unique(t, b, d_raw, d_uniq, d_num_sel_, n, RawEqual{});
+    }, max_raw);
+    cub_reserve(cub_new_scan_, [&](void* t, size_t& b, int64_t n) {
+        return cub::DeviceScan::ExclusiveSum(t, b, d_new_rank_, d_alt, n);
+    }, max_raw);
+    cub_reserve(cub_mask_sum_, [&](void* t, size_t& b, int64_t n) {
+        return cub::DeviceReduce::Sum(t, b, d_mask_, d_num_sel_, n);
+    }, (int64_t)W_det_ * H_det_);
 }

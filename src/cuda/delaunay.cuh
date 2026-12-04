@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <unordered_map>
 #include <unordered_set>
@@ -25,6 +26,9 @@ struct InsertTimings {
 //: tiles. Shared with the constructor's tiles_x_/tiles_y_ sizing below, so it
 //: lives here rather than in the .cu file that uses it most.
 static constexpr int MASK_TILE = 8;
+
+// CUB temp storage: see cub_scratch.cuh.
+struct CubTemp { void* ptr = nullptr; size_t bytes = 0; };
 
 class Delaunay {
 public:
@@ -294,7 +298,7 @@ private:
     // Scratch for the append kernel: 1/0 "is this candidate new" flags,
     // exclusive-scanned in place into each new candidate's rank among the
     // new ones -- new_tid = next_tid_host_ + rank, deterministic in the
-    // array order detect_and_dedup_'s thrust::unique already sorted
+    // array order detect_and_dedup_'s sort already ordered
     // candidates into (by vertex triplet). See append_triangles_kernel's
     // doc comment for why this order has to be deterministic.
     int32_t* d_new_rank_ = nullptr;         // (max_raw_triangles bound)
@@ -346,6 +350,14 @@ private:
     int64_t* d_mid_keys_ = nullptr;    // (max_seeds) packed midpoint pixel + edge index
     int32_t* d_mid_count_ = nullptr;   // (1)
     float*   d_prior_dist_ = nullptr;  // (max_seeds) nearest_prior_distance() output
+    // Output side of the CUB sorts, selects and scans below (8-byte slots, 12 per
+    // max_seed): the sorts are not in place, and every user finishes with the
+    // buffer before the next one starts.
+    void*    d_sort_alt_ = nullptr;
+    int32_t* d_num_sel_ = nullptr;     // (1) a count written by a CUB call or a counting kernel
+    mutable CubTemp cub_edge_sort_, cub_edge_unique_, cub_score_sort_, cub_mid_sort_,
+                    cub_mid_unique_, cub_stale_select_, cub_remap_scan_, cub_csr_sort_,
+                    cub_raw_sort_, cub_raw_unique_, cub_new_scan_, cub_mask_sum_;
     int      tiles_x_, tiles_y_;
     // d_centroid_index_'s dimensions: 3x the padded canvas per axis, since it
     // is indexed by an unrounded x3-scaled coordinate sum. See d_centroid_index_.
@@ -407,6 +419,9 @@ private:
     // constructor's catch block, so a cudaMalloc failure partway through
     // construction frees what already succeeded instead of leaking it.
     void free_device_buffers_() noexcept;
+    // Size every CubTemp above from the construction bounds.
+    void reserve_field_scratch_();
+    void reserve_topology_scratch_();
     void rebuild_sorted_rank_() const;
     void ensure_sorted_rank_() const;
     void ensure_csr_();

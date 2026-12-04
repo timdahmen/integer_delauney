@@ -3,15 +3,13 @@
 // three read via ensure_edges_. See delaunay.cuh's "scalar field" section for
 // why this lives beside the coordinates rather than on the host.
 #include "delaunay.cuh"
+#include "cub_scratch.cuh"
 #include "triangle_detect.cuh"
 #include "cuda_check.cuh"
 
 #include <cuda_runtime.h>
-#include <thrust/device_ptr.h>
-#include <thrust/count.h>
-#include <thrust/fill.h>
-#include <thrust/sort.h>
-#include <thrust/unique.h>
+#include <cub/device/device_radix_sort.cuh>
+#include <cub/device/device_select.cuh>
 
 #include <cstdint>
 #include <vector>
@@ -164,7 +162,8 @@ void score_edges_kernel(const int64_t* __restrict__ keys, int n_edges,
 //: key and sort to the end, out of reach.
 __global__
 void pack_score_keys_kernel(const float* __restrict__ scores, int n,
-                            float threshold, uint64_t* __restrict__ keys)
+                            float threshold, uint64_t* __restrict__ keys,
+                            int32_t* __restrict__ n_eligible)
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -174,8 +173,25 @@ void pack_score_keys_kernel(const float* __restrict__ scores, int n,
         uint32_t b;
         memcpy(&b, &s, sizeof(b));
         bits = ~b;
+        atomicAdd(n_eligible, 1);
     }
     keys[i] = ((uint64_t)bits << 32) | (uint32_t)i;
+}
+
+__global__
+void fill_float_kernel(float* __restrict__ out, int n, float v)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = v;
+}
+
+//: Retired slots all emit EDGE_KEY_DEAD, which sorts last and uniques down to a
+//: single trailing entry; drop it from the count.
+__global__
+void drop_dead_edge_kernel(const int64_t* __restrict__ keys, int32_t* __restrict__ count)
+{
+    const int n = *count;
+    if (n > 0 && keys[n - 1] == EDGE_KEY_DEAD) *count = n - 1;
 }
 
 //: Midpoints of the first `take` edges of the sorted key array.
@@ -212,12 +228,6 @@ void midpoints_from_sorted_kernel(const uint64_t* __restrict__ sorted, int take,
     out[atomicAdd(count, 1)] = pixel * (int64_t)take + r;
 }
 
-//: Count the edges a threshold admits, so `take` never exceeds them.
-struct AboveThreshold {
-    float t;
-    __device__ bool operator()(float s) const { return s > t && s > 0.f; }
-};
-
 // ---------------------------------------------------------------------------
 // ensure_edges_ / edge_scores / select_midpoints / get_edges
 // ---------------------------------------------------------------------------
@@ -234,7 +244,7 @@ void Delaunay::ensure_edges_() const
     const RawTriangle* d_tris = static_cast<const RawTriangle*>(d_raw_buf_);
     int64_t* d_keys = static_cast<int64_t*>(d_edge_keys_);
 
-    // No sync here either: thrust::sort/unique below run on the same
+    // No sync here either: the CUB sort and unique below run on the same
     // default stream as this kernel, and the cudaMemcpy further down is
     // itself synchronous -- both already guarantee this kernel's output is
     // visible before it's needed, same reasoning as select_midpoints below.
@@ -242,18 +252,20 @@ void Delaunay::ensure_edges_() const
         d_tris, n_tri, (int64_t)N_, d_dead_, d_keys);
     CUDA_CHECK_LAST_ERROR();
 
-    thrust::device_ptr<int64_t> p(d_keys);
-    thrust::sort(p, p + (size_t)n_tri * 3);
-    auto end = thrust::unique(p, p + (size_t)n_tri * 3);
-    int n = (int)(end - p);
-    // Retired slots all emit EDGE_KEY_DEAD, which sorts last and uniques down
-    // to the single trailing entry dropped here.
-    if (n > 0) {
-        int64_t last = 0;
-        CUDA_CHECK(cudaMemcpy(&last, d_keys + (n - 1), sizeof(int64_t),
-                   cudaMemcpyDeviceToHost));
-        if (last == EDGE_KEY_DEAD) --n;
-    }
+    // Sort into the alternate buffer, then keep the first of each run of equal
+    // keys back in d_edge_keys_.
+    const int64_t n_keys = (int64_t)n_tri * 3;
+    int64_t* d_alt = static_cast<int64_t*>(d_sort_alt_);
+    cub_run(cub_edge_sort_, [&](void* t, size_t& b, int64_t n) {
+        return cub::DeviceRadixSort::SortKeys(t, b, d_keys, d_alt, n, 0, 64);
+    }, n_keys);
+    cub_run(cub_edge_unique_, [&](void* t, size_t& b, int64_t n) {
+        return cub::DeviceSelect::Unique(t, b, d_alt, d_keys, d_num_sel_, n);
+    }, n_keys);
+    drop_dead_edge_kernel<<<1, 1>>>(d_keys, d_num_sel_);
+    CUDA_CHECK_LAST_ERROR();
+    int32_t n = 0;
+    CUDA_CHECK(cudaMemcpy(&n, d_num_sel_, sizeof(int32_t), cudaMemcpyDeviceToHost));
     n_edges_ = n;
 }
 
@@ -287,8 +299,8 @@ void Delaunay::select_midpoints(double min_length, int count, float threshold,
         throw std::logic_error(
             "select_midpoints needs a value per seed; pass values to insert_deferred");
 
-    // No sync between these launches, or before the thrust calls below --
-    // all of it (kernels and thrust) runs on the same default stream, so
+    // No sync between these launches, or before the CUB calls below --
+    // all of it (kernels and CUB) runs on the same default stream, so
     // stream ordering already guarantees each step sees the previous
     // step's output. cudaGetLastError still catches a launch-config
     // failure immediately without forcing a wait for completion; see
@@ -301,22 +313,24 @@ void Delaunay::select_midpoints(double min_length, int count, float threshold,
     // The whole of the selection: order the edges best-first and take the
     // front. No threshold crosses to the caller and none comes back, because
     // the key is a total order and `count` is therefore exact.
+    CUDA_CHECK(cudaMemset(d_num_sel_, 0, sizeof(int32_t)));
     pack_score_keys_kernel<<<(n_edges_ + 255) / 256, 256>>>(
-        d_scores_, n_edges_, threshold, d_score_keys_);
+        d_scores_, n_edges_, threshold, d_score_keys_, d_num_sel_);
     CUDA_CHECK_LAST_ERROR();
 
-    thrust::device_ptr<float> sc(d_scores_);
-    const int n_eligible = (int)thrust::count_if(sc, sc + n_edges_,
-                                                 AboveThreshold{threshold});
+    int32_t n_eligible = 0;
+    CUDA_CHECK(cudaMemcpy(&n_eligible, d_num_sel_, sizeof(int32_t), cudaMemcpyDeviceToHost));
     if (n_eligible == 0) return;
-    const int take = std::min(count, n_eligible);
+    const int take = std::min(count, (int)n_eligible);
 
-    thrust::device_ptr<uint64_t> kp(d_score_keys_);
-    thrust::sort(kp, kp + n_edges_);
+    uint64_t* d_sorted_keys = static_cast<uint64_t*>(d_sort_alt_);
+    cub_run(cub_score_sort_, [&](void* t, size_t& b, int64_t n) {
+        return cub::DeviceRadixSort::SortKeys(t, b, d_score_keys_, d_sorted_keys, n, 0, 64);
+    }, n_edges_);
 
     CUDA_CHECK(cudaMemset(d_mid_count_, 0, sizeof(int32_t)));
     midpoints_from_sorted_kernel<<<(take + 255) / 256, 256>>>(
-        d_score_keys_, take, static_cast<const int64_t*>(d_edge_keys_),
+        d_sorted_keys, take, static_cast<const int64_t*>(d_edge_keys_),
         (int64_t)N_, d_sx_, d_sy_, W_det_, H_det_, P_, d_grid_,
         d_mid_keys_, d_mid_count_);
     CUDA_CHECK_LAST_ERROR();
@@ -330,10 +344,16 @@ void Delaunay::select_midpoints(double min_length, int count, float threshold,
     // Sorting by (pixel, rank) puts colliding midpoints together with the
     // best-scoring one first, so uniquing on the pixel keeps a deterministic
     // choice -- the emission order above is not, being an atomic race.
-    thrust::device_ptr<int64_t> p(d_mid_keys_);
-    thrust::sort(p, p + n);
-    auto end_it = thrust::unique(p, p + n, SamePixel{(int64_t)take});
-    const int m = (int)(end_it - p);
+    int64_t* d_alt = static_cast<int64_t*>(d_sort_alt_);
+    cub_run(cub_mid_sort_, [&](void* t, size_t& b, int64_t cnt) {
+        return cub::DeviceRadixSort::SortKeys(t, b, d_mid_keys_, d_alt, cnt, 0, 64);
+    }, n);
+    cub_run(cub_mid_unique_, [&](void* t, size_t& b, int64_t cnt) {
+        return cub::DeviceSelect::Unique(t, b, d_alt, d_mid_keys_, d_num_sel_, cnt,
+                                         SamePixel{(int64_t)take});
+    }, n);
+    int32_t m = 0;
+    CUDA_CHECK(cudaMemcpy(&m, d_num_sel_, sizeof(int32_t), cudaMemcpyDeviceToHost));
 
     std::vector<int64_t> h_keys(m);
     CUDA_CHECK(cudaMemcpy(h_keys.data(), d_mid_keys_, (size_t)m * sizeof(int64_t),
@@ -371,8 +391,8 @@ void Delaunay::nearest_prior_distance(int n_frame_points) const
     ensure_edges_();
     if (n_frame_points <= 0) return;
 
-    thrust::device_ptr<float> out_ptr(d_prior_dist_);
-    thrust::fill(thrust::device, out_ptr, out_ptr + n_frame_points, HUGE_VALF);
+    fill_float_kernel<<<(n_frame_points + 255) / 256, 256>>>(d_prior_dist_, n_frame_points, HUGE_VALF);
+    CUDA_CHECK_LAST_ERROR();
 
     if (n_edges_ > 0) {
         nearest_prior_distance_kernel<<<(n_edges_ + 255) / 256, 256>>>(
@@ -384,4 +404,28 @@ void Delaunay::nearest_prior_distance(int n_frame_points) const
     finalize_prior_distance_kernel<<<(n_frame_points + 255) / 256, 256>>>(
         d_prior_dist_, n_frame_points);
     CUDA_CHECK_LAST_ERROR();
+}
+
+void Delaunay::reserve_field_scratch_()
+{
+    const int64_t max_edges = (int64_t)max_seeds_ * 12;
+    int64_t* d_k = static_cast<int64_t*>(d_edge_keys_);
+    int64_t* d_alt = static_cast<int64_t*>(d_sort_alt_);
+    cub_reserve(cub_edge_sort_, [&](void* t, size_t& b, int64_t n) {
+        return cub::DeviceRadixSort::SortKeys(t, b, d_k, d_alt, n, 0, 64);
+    }, max_edges);
+    cub_reserve(cub_edge_unique_, [&](void* t, size_t& b, int64_t n) {
+        return cub::DeviceSelect::Unique(t, b, d_alt, d_k, d_num_sel_, n);
+    }, max_edges);
+    uint64_t* d_u = static_cast<uint64_t*>(d_sort_alt_);
+    cub_reserve(cub_score_sort_, [&](void* t, size_t& b, int64_t n) {
+        return cub::DeviceRadixSort::SortKeys(t, b, d_score_keys_, d_u, n, 0, 64);
+    }, max_edges);
+    cub_reserve(cub_mid_sort_, [&](void* t, size_t& b, int64_t n) {
+        return cub::DeviceRadixSort::SortKeys(t, b, d_mid_keys_, d_alt, n, 0, 64);
+    }, max_seeds_);
+    cub_reserve(cub_mid_unique_, [&](void* t, size_t& b, int64_t n) {
+        return cub::DeviceSelect::Unique(t, b, d_alt, d_mid_keys_, d_num_sel_, n,
+                                         SamePixel{1});
+    }, max_seeds_);
 }

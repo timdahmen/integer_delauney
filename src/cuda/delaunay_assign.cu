@@ -8,8 +8,8 @@
 #include "cuda_check.cuh"
 
 #include <cuda_runtime.h>
-#include <thrust/device_ptr.h>
-#include <thrust/reduce.h>
+#include <cub/device/device_reduce.cuh>
+#include "cub_scratch.cuh"
 
 //: Above this share of the image a masked assignment costs more than an
 //: unmasked one -- the per-thread mask read and the scattered writes outweigh
@@ -127,8 +127,12 @@ void Delaunay::build_reassign_mask_()
 
 int Delaunay::count_mask_()
 {
-    thrust::device_ptr<int32_t> p(d_mask_);
-    return (int)thrust::reduce(p, p + (size_t)W_det_ * H_det_, (int32_t)0);
+    cub_run(cub_mask_sum_, [&](void* t, size_t& b, int64_t n) {
+        return cub::DeviceReduce::Sum(t, b, d_mask_, d_num_sel_, n);
+    }, (int64_t)W_det_ * H_det_);
+    int32_t total = 0;
+    CUDA_CHECK(cudaMemcpy(&total, d_num_sel_, sizeof(int32_t), cudaMemcpyDeviceToHost));
+    return (int)total;
 }
 
 void Delaunay::assign_pending_(float* asgn_ms)
