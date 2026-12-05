@@ -166,11 +166,9 @@ public:
     // history, chronologically older despite its higher index in this
     // rebuild). -1 where a seed has no such neighbour. Writes
     // device_prior_dist(), valid under the same staleness rule as
-    // finalise_device()'s views (see generation()). A directional
-    // scatter-min over get_edges()'s own edge list, done here instead of
-    // downloading it: get_edges() is sized by the whole retained mesh, most
-    // of which this query never needs.
-    void nearest_prior_distance(int n_frame_points) const;
+    // finalise_device()'s views (see generation()). Read off the seed-to-
+    // triangle index finalise builds, so no edge list is extracted.
+    void nearest_prior_distance(int n_frame_points);
     const float* device_prior_dist() const { return d_prior_dist_; }
 
     // ---- scalar field on the vertices, and the edge metric over it ----

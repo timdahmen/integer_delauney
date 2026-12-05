@@ -80,50 +80,37 @@ void unpack_edge(int64_t key, int64_t n_seeds, int32_t& a, int32_t& b)
     b = (int32_t)(key % n_seeds);
 }
 
-// nearest_prior_distance_kernel: one thread per edge, atomicMin-scatters
-// its length into the "prior" endpoint's output slot. a <= b always (see
-// build_edge_keys_kernel), so a==b never happens and !a_frame implies
-// !b_frame too -- the only two cases worth a write are both endpoints <
-// n_frame_points (only the higher-indexed, later-inserted one, b, may
-// count the other as prior) and exactly a < n_frame_points <= b (b is
-// retained history, chronologically older despite its higher index in
-// this rebuild, so it is always prior for a).
-//
-// atomicMin on a non-negative float's bit pattern is exactly atomicMin on
-// the float: IEEE-754's non-negative encodings and the unsigned integers
-// they bit-cast to are ordered the same way (the same trick
-// pdf_pipeline.cu's residual scatter uses with atomicMax). `out` must be
-// pre-filled with a value no real distance can beat (+inf) -- see
-// finalize_prior_distance_kernel below for turning a slot nothing wrote
-// into the -1 sentinel callers expect.
+// nearest_prior_distance_kernel: one thread per frame seed p, walking the
+// triangles the CSR lists for p. A neighbour q counts as prior when q < p
+// (inserted earlier in the same frame) or q >= n_frame_points (retained
+// history, chronologically older despite its higher index in this rebuild).
+// A neighbour reached through two triangles is visited twice, which a minimum
+// does not mind. -1 where p has no prior neighbour.
 __global__
-void nearest_prior_distance_kernel(const int64_t* __restrict__ keys, int n_edges,
-                                   int64_t n_seeds,
+void nearest_prior_distance_kernel(const RawTriangle* __restrict__ tris,
+                                   const int32_t* __restrict__ csr_ptr,
+                                   const int32_t* __restrict__ csr_idx,
                                    const int32_t* __restrict__ sx,
                                    const int32_t* __restrict__ sy,
                                    int n_frame_points,
                                    float* __restrict__ out)
 {
-    int e = blockIdx.x * blockDim.x + threadIdx.x;
-    if (e >= n_edges) return;
-    int32_t a, b;
-    unpack_edge(keys[e], n_seeds, a, b);
-    if (a >= n_frame_points) return;
+    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= n_frame_points) return;
 
-    const double dx = (double)sx[a] - sx[b];
-    const double dy = (double)sy[a] - sy[b];
-    const float dist = (float)sqrt(dx * dx + dy * dy);
-
-    const int32_t target = (b < n_frame_points) ? b : a;
-    atomicMin((unsigned int*)&out[target], __float_as_uint(dist));
-}
-
-__global__
-void finalize_prior_distance_kernel(float* __restrict__ out, int n)
-{
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    if (!isfinite(out[i])) out[i] = -1.0f;
+    float best = HUGE_VALF;
+    for (int j = csr_ptr[p]; j < csr_ptr[p + 1]; ++j) {
+        const RawTriangle t = tris[csr_idx[j]];
+        const int32_t corners[3] = {t.orig_a, t.orig_b, t.orig_c};
+        for (int c = 0; c < 3; ++c) {
+            const int32_t q = corners[c];
+            if (q == p || (q > p && q < n_frame_points)) continue;
+            const double dx = (double)sx[p] - sx[q];
+            const double dy = (double)sy[p] - sy[q];
+            best = fminf(best, (float)sqrt(dx * dx + dy * dy));
+        }
+    }
+    out[p] = isfinite(best) ? best : -1.0f;
 }
 
 //: |dv| * |ab|, or zero for an edge too short to subdivide.
@@ -176,13 +163,6 @@ void pack_score_keys_kernel(const float* __restrict__ scores, int n,
         atomicAdd(n_eligible, 1);
     }
     keys[i] = ((uint64_t)bits << 32) | (uint32_t)i;
-}
-
-__global__
-void fill_float_kernel(float* __restrict__ out, int n, float v)
-{
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) out[i] = v;
 }
 
 //: Retired slots all emit EDGE_KEY_DEAD, which sorts last and uniques down to a
@@ -386,23 +366,13 @@ void Delaunay::get_edges(std::vector<int32_t>& out) const
                cudaMemcpyDeviceToHost));
 }
 
-void Delaunay::nearest_prior_distance(int n_frame_points) const
+void Delaunay::nearest_prior_distance(int n_frame_points)
 {
-    ensure_edges_();
     if (n_frame_points <= 0) return;
-
-    fill_float_kernel<<<(n_frame_points + 255) / 256, 256>>>(d_prior_dist_, n_frame_points, HUGE_VALF);
-    CUDA_CHECK_LAST_ERROR();
-
-    if (n_edges_ > 0) {
-        nearest_prior_distance_kernel<<<(n_edges_ + 255) / 256, 256>>>(
-            static_cast<const int64_t*>(d_edge_keys_), n_edges_, (int64_t)N_,
-            d_sx_, d_sy_, n_frame_points, d_prior_dist_);
-        CUDA_CHECK_LAST_ERROR();
-    }
-
-    finalize_prior_distance_kernel<<<(n_frame_points + 255) / 256, 256>>>(
-        d_prior_dist_, n_frame_points);
+    ensure_csr_();
+    nearest_prior_distance_kernel<<<(n_frame_points + 255) / 256, 256>>>(
+        static_cast<const RawTriangle*>(d_raw_buf_), d_csr_ptr_, d_csr_idx_,
+        d_sx_, d_sy_, n_frame_points, d_prior_dist_);
     CUDA_CHECK_LAST_ERROR();
 }
 
