@@ -215,7 +215,6 @@ void Delaunay::in_circumsphere(const std::vector<int32_t>& qx,
             static_cast<const RawTriangle*>(d_raw_buf_),
             d_sx_, d_sy_, d_csr_ptr_, d_csr_idx_, N_, d_m, d_t);
         CUDA_CHECK_LAST_ERROR();
-        CUDA_CHECK(cudaDeviceSynchronize());
         CUDA_CHECK(cudaMemcpy(mask_out.data() + off, d_m, (size_t)k * sizeof(uint8_t),
                    cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpy(tid_out.data() + off, d_t, (size_t)k * sizeof(int32_t),
@@ -282,7 +281,6 @@ void Delaunay::locate(const std::vector<int32_t>& qx,
             static_cast<const RawTriangle*>(d_raw_buf_),
             d_sx_, d_sy_, d_csr_ptr_, d_csr_idx_, N_, d_out);
         CUDA_CHECK_LAST_ERROR();
-        CUDA_CHECK(cudaDeviceSynchronize());
         CUDA_CHECK(cudaMemcpy(out.data() + off, d_out, (size_t)k * sizeof(int32_t),
                    cudaMemcpyDeviceToHost));
     }

@@ -109,7 +109,6 @@ void cuda_compute_voronoi(
     for (int step = jfa_start_step(W, H); step >= 1; step /= 2) {
         voronoi_step_kernel<<<grid, block>>>(d_a, d_b, W, H, d_sx, d_sy, step, d_flag);
         CUDA_CHECK_LAST_ERROR();
-        CUDA_CHECK(cudaDeviceSynchronize());
         int32_t* tmp = d_a; d_a = d_b; d_b = tmp;
     }
 
@@ -121,7 +120,6 @@ void cuda_compute_voronoi(
 
         voronoi_step_kernel<<<grid, block>>>(d_a, d_b, W, H, d_sx, d_sy, 1, d_flag);
         CUDA_CHECK_LAST_ERROR();
-        CUDA_CHECK(cudaDeviceSynchronize());
 
         int32_t* tmp = d_a; d_a = d_b; d_b = tmp;
 

@@ -262,7 +262,6 @@ void Delaunay::edge_scores(double min_length, std::vector<float>& out) const
         static_cast<const int64_t*>(d_edge_keys_), n_edges_, (int64_t)N_,
         d_sx_, d_sy_, d_values_, min_length * min_length, d_scores_);
     CUDA_CHECK_LAST_ERROR();
-    CUDA_CHECK(cudaDeviceSynchronize());
 
     out.resize(n_edges_);
     CUDA_CHECK(cudaMemcpy(out.data(), d_scores_, (size_t)n_edges_ * sizeof(float),
@@ -359,7 +358,6 @@ void Delaunay::get_edges(std::vector<int32_t>& out) const
         static_cast<const int64_t*>(d_edge_keys_), n_edges_, (int64_t)N_,
         d_edge_out_);
     CUDA_CHECK_LAST_ERROR();
-    CUDA_CHECK(cudaDeviceSynchronize());
 
     out.resize((size_t)n_edges_ * 2);
     CUDA_CHECK(cudaMemcpy(out.data(), d_edge_out_, (size_t)n_edges_ * 2 * sizeof(int32_t),

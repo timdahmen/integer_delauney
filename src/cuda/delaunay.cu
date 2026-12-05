@@ -328,7 +328,6 @@ void Delaunay::apply_batch_(
     if (error) {
         release_claims_kernel<<<(k + 255) / 256, 256>>>(d_xs, d_ys, k, W_, H_, d_occ_);
         CUDA_CHECK_LAST_ERROR();
-        CUDA_CHECK(cudaDeviceSynchronize());
         if (error & SEED_ERR_BOUNDS)
             throw std::invalid_argument("seed coordinate out of bounds");
         if (error & SEED_ERR_EXISTS)
@@ -362,7 +361,6 @@ void Delaunay::apply_batch_(
     write_seeds_kernel<<<(k+255)/256, 256>>>(
         d_grid_, d_changed_, W_det_, d_sx_ + N_ - k, d_sy_ + N_ - k, N_ - k, k);
     CUDA_CHECK_LAST_ERROR();
-    CUDA_CHECK(cudaDeviceSynchronize());
 
     // BFS
     run_bfs_(bfs_ms_out, iters_out);

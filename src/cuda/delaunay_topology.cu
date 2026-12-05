@@ -463,7 +463,6 @@ int Delaunay::detect_and_dedup_(const int32_t* mask, float* detect_ms, float* de
     find_triangle_seeds_kernel<<<grid_dim, block>>>(
         d_grid_, W_det_, H_det_, d_sx_, d_sy_, d_raw, d_counter, mask);
     CUDA_CHECK_LAST_ERROR();
-    CUDA_CHECK(cudaDeviceSynchronize());
     int32_t raw_count = 0;
     CUDA_CHECK(cudaMemcpy(&raw_count, d_counter, sizeof(int32_t), cudaMemcpyDeviceToHost));
     timer.mark(1);
@@ -531,7 +530,6 @@ void Delaunay::partial_topology_(float* det_ms, float* dedup_ms)
     // re-detect regions earlier rounds already handled.
     dilate_fixed_kernel<<<grid_dim, block>>>(d_changed_, d_mask_, W_det_, H_det_, 2);
     CUDA_CHECK_LAST_ERROR();
-    CUDA_CHECK(cudaDeviceSynchronize());
 
     // Which existing triangles the border invalidates. Sampling the mask at the
     // triangles' own canonical pixels moves N_tri flags instead of the whole
@@ -545,7 +543,6 @@ void Delaunay::partial_topology_(float* det_ms, float* dedup_ms)
             static_cast<RawTriangle*>(d_raw_buf_), old_count,
             d_mask_, W_det_, H_det_, d_stale_);
         CUDA_CHECK_LAST_ERROR();
-        CUDA_CHECK(cudaDeviceSynchronize());
 
         // Compacted on the device: old_count can be the whole registry, but a
         // change typically retires a handful, so this stays proportional to

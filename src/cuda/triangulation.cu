@@ -236,7 +236,6 @@ void cuda_compute_triangulation(
     find_triangle_seeds_kernel<<<grid_det, block>>>(
         d_n, W_det, H_det, d_sx, d_sy, d_raw, d_counter);
     CUDA_CHECK_LAST_ERROR();
-    CUDA_CHECK(cudaDeviceSynchronize());
 
     int32_t raw_count = 0;
     CUDA_CHECK(cudaMemcpy(&raw_count, d_counter, sizeof(int32_t), cudaMemcpyDeviceToHost));
@@ -318,7 +317,6 @@ void cuda_compute_triangulation(
             d_csr_ptr, d_csr_idx,
             N_seeds, window_cap);
         CUDA_CHECK_LAST_ERROR();
-        CUDA_CHECK(cudaDeviceSynchronize());
     } else {
         CUDA_CHECK(cudaMemset(d_t, -1, N * sizeof(int32_t)));
     }
