@@ -20,13 +20,6 @@ struct InsertTimings {
     float assign_ms = 0.f;
 };
 
-//: Tile edge for the dirty prefilter in delaunay_assign.cu's reassign mask.
-//: Small enough that a tile rarely covers unchanged ground, large enough that
-//: a WINDOW_CAP-sized window (delaunay_locate.cuh) spans only a handful of
-//: tiles. Shared with the constructor's tiles_x_/tiles_y_ sizing below, so it
-//: lives here rather than in the .cu file that uses it most.
-static constexpr int MASK_TILE = 8;
-
 // CUB temp storage: see cub_scratch.cuh.
 struct CubTemp { void* ptr = nullptr; size_t bytes = 0; };
 
@@ -364,14 +357,7 @@ private:
     // d_csr_idx_'s values during the sort; not meaningful afterwards.
     int32_t* d_csr_pair_seed_ = nullptr; // (max_seeds*12)
     int32_t* d_updated_flag_ = nullptr;// (1)     BFS convergence flag
-    int32_t* d_mask_ = nullptr;        // (H*W)   reused for border / reassign masks
-    // Changes since the last finalise, as opposed to d_changed_, which holds
-    // only the current insert's.  Detection is scoped by the latter so a
-    // deferred round does not re-detect earlier rounds' regions; assignment is
-    // scoped by the former because it has not run for any of them yet.
-    int32_t* d_dirty_accum_ = nullptr; // (H*W)   union of d_changed_ since last finalise
-    int32_t* d_tile_dirty_ = nullptr;  // (tiles) tile-level dirty flags, mask prefilter
-    int32_t* d_count_ = nullptr;       // (1)     dirty-pixel counter for the cost switch
+    int32_t* d_mask_ = nullptr;        // (H*W)   the border mask partial_topology_ scopes detection to
     // Persistent scratch, allocated once here rather than cudaMalloc'd and
     // freed per call: all are bounded by max_seeds or the triangle bound, so
     // the size is known at construction, and a cudaFree synchronises the
@@ -410,9 +396,8 @@ private:
     int32_t* d_num_sel_ = nullptr;     // (1) a count written by a CUB call or a counting kernel
     mutable CubTemp cub_edge_sort_, cub_edge_unique_, cub_score_sort_, cub_mid_sort_,
                     cub_mid_unique_, cub_stale_select_, cub_remap_scan_, cub_csr_sort_,
-                    cub_raw_sort_, cub_raw_unique_, cub_new_scan_, cub_mask_sum_,
+                    cub_raw_sort_, cub_raw_unique_, cub_new_scan_,
                     cub_seed_sort_;
-    int      tiles_x_, tiles_y_;
     // d_centroid_index_'s dimensions: 3x the padded canvas per axis, since it
     // is indexed by an unrounded x3-scaled coordinate sum. See d_centroid_index_.
     int      centroid_index_w_, centroid_index_h_;
@@ -491,14 +476,12 @@ private:
     void apply_batch_(const int32_t* d_xs, const int32_t* d_ys,
                       const float* d_values, int k,
                       float* bfs_ms_out, int* iters_out = nullptr);
-    // Pixel assignment over d_dirty_accum_, masked or full by measured cost.
+    // Rasterise every live triangle into d_t_grid_ (delaunay_assign.cu).
     void assign_pending_(float* assign_ms);
-    void build_reassign_mask_();
-    int  count_mask_();
     void rebuild_csr_and_upload_();
     // Squeeze the retired slots out and renumber, entirely device-side: an
     // exclusive scan over live/dead gives each survivor's new dense tid
-    // (which doubles as d_remap_'s content for remap_tgrid_kernel), a scatter
+    // (which doubles as d_remap_'s content), a scatter
     // kernel writes survivors into d_raw_buf_compact_, then the two buffers
     // swap. O(total triangles), so it runs when the holes are worth the
     // pass, and before outputs are built -- tri_map is indexed by triangle id

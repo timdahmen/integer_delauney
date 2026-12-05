@@ -17,9 +17,9 @@
 // ---------------------------------------------------------------------------
 // Lazy rebuilds of the derived structures
 //
-// The CSR is read only by assign_triangles_kernel and the sorted ranks only
-// by the two output builders, so a deferred round pays for neither until one
-// is actually needed.
+// The CSR is read only by the point queries and nearest_prior_distance, and
+// the sorted ranks only by the two output builders, so a deferred round pays
+// for neither until one is actually needed.
 // ---------------------------------------------------------------------------
 
 void Delaunay::ensure_csr_()

@@ -2,14 +2,13 @@
 // insert/finalise orchestration. Everything each stage actually does lives
 // beside its own kernels -- delaunay_voronoi.cu (seed write + BFS),
 // delaunay_topology.cu (detect/dedup/registry/CSR), delaunay_assign.cu
-// (pixel assignment + its masks), delaunay_scalar_field.cu (edge scores and
+// (pixel assignment), delaunay_scalar_field.cu (edge scores and
 // midpoint selection) and delaunay_query.cu (locate/in_circumsphere) -- this
 // file is the spine that calls them in the right order.
 //
 // The work splits into topology (cheap, scoped to the changed region) and pixel
-// assignment (expensive, and the only stage whose dirty region saturates once a
-// batch is large and scattered). They are separate calls so that a caller
-// inserting repeatedly pays assignment once rather than per insert:
+// assignment (a pass over the whole canvas). They are separate calls so that a
+// caller inserting repeatedly pays assignment once rather than per insert:
 //
 //   insert_deferred(batch)  ->  topology only, changes accumulate
 //   finalise()              ->  one assignment pass + outputs
@@ -17,23 +16,17 @@
 //
 // insert_deferred(batch):
 //   1. Write new seeds into d_grid_ at distance 0.
-//   2. BFS until convergence; d_changed_ collects every cell that moved, and is
-//      OR-ed into d_dirty_accum_, the union awaiting assignment.
+//   2. BFS until convergence; d_changed_ collects every cell that moved.
 //   3. First insert -> full topology (detect over the whole grid).
 //      Subsequent inserts -> partial topology:
 //        a. Dilate d_changed_ by 2 px -> border mask (re-detect here).
 //        b. Flag triangles whose canonical pixel is in border, by sampling the
 //           mask on the device at those positions.
-//        c. Re-detect in border, merge new triplets, compact the registry.
-//        d. Remap d_t_grid_ through old->new; deleted triangles leave
-//           NO_TRIANGLE.
+//        c. Re-detect in border, merge new triplets.
 //
 // finalise():
-//   5. Build the reassign mask from d_dirty_accum_: per-pixel radius
-//      R = min(sqrt(dist)+SLACK, CAP) via a tile prefilter, plus every pixel
-//      left at NO_TRIANGLE by the remap.
-//   6. Assign, masked or full according to how much of the image is dirty.
-//   7. Materialise tri_map and the (H,W,3) grid.
+//   4. Compact the registry, then rasterise every live triangle into d_t_grid_.
+//   5. Materialise tri_map and the (H,W,3) grid.
 
 #include "delaunay.cuh"
 #include "cub_scratch.cuh"
@@ -47,13 +40,11 @@
 #include <stdexcept>
 #include <vector>
 
-// Defined in delaunay_voronoi.cu and delaunay_assign.cu respectively;
-// apply_batch_ below is their only caller in this file.
+// Defined in delaunay_voronoi.cu; apply_batch_ below is its only caller in this
+// file.
 __global__ void write_seeds_kernel(int32_t* grid, int32_t* changed_mask, int W,
                                    const int32_t* xs, const int32_t* ys,
                                    int32_t base_id, int k);
-__global__ void or_mask_kernel(const int32_t* __restrict__ src,
-                               int32_t* __restrict__ dst, int N);
 
 // ---------------------------------------------------------------------------
 // Constructor / Destructor
@@ -77,8 +68,6 @@ Delaunay::Delaunay(int width, int height, int max_seeds,
     const int N = W_det_ * H_det_;
     seed_key_bits_ = 1;
     while ((uint64_t(1) << seed_key_bits_) < uint64_t(N)) ++seed_key_bits_;
-    tiles_x_ = (W_det_ + MASK_TILE - 1) / MASK_TILE;
-    tiles_y_ = (H_det_ + MASK_TILE - 1) / MASK_TILE;
     // 3x resolution per axis: see d_centroid_index_'s doc comment.
     centroid_index_w_ = 3 * W_det_ - 2;
     centroid_index_h_ = 3 * H_det_ - 2;
@@ -120,10 +109,6 @@ Delaunay::Delaunay(int width, int height, int max_seeds,
         CUDA_CHECK(cudaMalloc(&d_csr_pair_seed_,(size_t)max_seeds * 12 * sizeof(int32_t)));
         CUDA_CHECK(cudaMalloc(&d_updated_flag_, 1                      * sizeof(int32_t)));
         CUDA_CHECK(cudaMalloc(&d_mask_,         (size_t)N              * sizeof(int32_t)));
-        CUDA_CHECK(cudaMalloc(&d_dirty_accum_,  (size_t)N              * sizeof(int32_t)));
-        CUDA_CHECK(cudaMalloc(&d_tile_dirty_,
-                   (size_t)tiles_x_ * tiles_y_ * sizeof(int32_t)));
-        CUDA_CHECK(cudaMalloc(&d_count_,        1                      * sizeof(int32_t)));
         // A planar triangulation of n points has under 2n triangles; the detection
         // buffer is sized the same way the CSR is, so match that bound.
         CUDA_CHECK(cudaMalloc(&d_stale_,        (size_t)max_seeds * 4  * sizeof(uint8_t)));
@@ -159,7 +144,6 @@ Delaunay::Delaunay(int width, int height, int max_seeds,
         CUDA_CHECK(cudaMemset(d_grid_,   SENTINEL_BYTE, (size_t)N * 2 * sizeof(int32_t)));
         CUDA_CHECK(cudaMemset(d_t_grid_, SENTINEL_BYTE, (size_t)N     * sizeof(int32_t)));
         CUDA_CHECK(cudaMemset(d_changed_,  0, (size_t)N     * sizeof(int32_t)));
-        CUDA_CHECK(cudaMemset(d_dirty_accum_, 0, (size_t)N  * sizeof(int32_t)));
         // SENTINEL_BYTE (all bits set) is NO_TRIANGLE (-1) read back as int32_t,
         // same trick d_t_grid_ above relies on.
         CUDA_CHECK(cudaMemset(d_centroid_index_, SENTINEL_BYTE,
@@ -182,12 +166,11 @@ void Delaunay::reset()
 {
     const int N = W_det_ * H_det_;
 
-    // d_grid_/d_t_grid_/d_dirty_accum_: same memsets the constructor applies,
+    // d_grid_/d_t_grid_: same memsets the constructor applies,
     // over the same buffers -- no cudaMalloc, so this is the
     // allocation-free half of construction.
     CUDA_CHECK(cudaMemset(d_grid_,   SENTINEL_BYTE, (size_t)N * 2 * sizeof(int32_t)));
     CUDA_CHECK(cudaMemset(d_t_grid_, SENTINEL_BYTE, (size_t)N     * sizeof(int32_t)));
-    CUDA_CHECK(cudaMemset(d_dirty_accum_, 0, (size_t)N  * sizeof(int32_t)));
     CUDA_CHECK(cudaMemset(d_centroid_index_, SENTINEL_BYTE,
                (size_t)centroid_index_w_ * centroid_index_h_ * sizeof(int32_t)));
     CUDA_CHECK(cudaMemset(d_occ_, 0, (size_t)W_ * H_ * sizeof(int32_t)));
@@ -236,11 +219,10 @@ void Delaunay::free_device_buffers_() noexcept
     CUDA_CHECK_NOTHROW(cudaFree(d_query_t_)); CUDA_CHECK_NOTHROW(cudaFree(d_query_mask_)); CUDA_CHECK_NOTHROW(cudaFree(d_query_tid_));
     for (CubTemp* t : {&cub_edge_sort_, &cub_edge_unique_, &cub_score_sort_, &cub_mid_sort_,
                        &cub_mid_unique_, &cub_stale_select_, &cub_remap_scan_, &cub_csr_sort_,
-                       &cub_raw_sort_, &cub_raw_unique_, &cub_new_scan_, &cub_mask_sum_,
+                       &cub_raw_sort_, &cub_raw_unique_, &cub_new_scan_,
                        &cub_seed_sort_})
         cub_free(*t);
     CUDA_CHECK_NOTHROW(cudaFree(d_updated_flag_)); CUDA_CHECK_NOTHROW(cudaFree(d_mask_));
-    CUDA_CHECK_NOTHROW(cudaFree(d_dirty_accum_));  CUDA_CHECK_NOTHROW(cudaFree(d_tile_dirty_)); CUDA_CHECK_NOTHROW(cudaFree(d_count_));
     CUDA_CHECK_NOTHROW(cudaFree(d_stale_));
     CUDA_CHECK_NOTHROW(cudaFree(d_tri_count_));  CUDA_CHECK_NOTHROW(cudaFree(d_seed_stage_));
     CUDA_CHECK_NOTHROW(cudaFree(d_remap_));      CUDA_CHECK_NOTHROW(cudaFree(d_edge_out_));
@@ -261,7 +243,6 @@ void Delaunay::free_device_buffers_() noexcept
     d_score_keys_ = nullptr;
     d_mid_keys_ = nullptr;
     d_mid_count_ = d_updated_flag_ = d_mask_ = nullptr;
-    d_dirty_accum_ = d_tile_dirty_ = d_count_ = nullptr;
     d_stale_ = nullptr;
     d_tri_count_ = d_seed_stage_ = d_remap_ = d_edge_out_ = nullptr;
     d_occ_ = d_error_ = d_sorted_x_ = d_sorted_y_ = d_sort_idx_in_ = d_sort_idx_out_ = nullptr;
@@ -373,8 +354,7 @@ void Delaunay::apply_batch_(
     // Reset change accumulator before writing seeds (so seed positions
     // are the first entries in d_changed_ — necessary for partial_topology_
     // to cover detection positions that touch the seed cell directly).
-    // d_changed_ is per-insert and scopes detection; d_dirty_accum_ below is
-    // the union since the last finalise and scopes assignment.
+    // d_changed_ is per-insert and scopes detection.
     CUDA_CHECK(cudaMemset(d_changed_, 0, (size_t)W_det_ * H_det_ * sizeof(int32_t)));
 
     // Write seeds into grid (also marks seed cells in d_changed_). Reads
@@ -387,11 +367,6 @@ void Delaunay::apply_batch_(
     // BFS
     run_bfs_(bfs_ms_out, iters_out);
 
-    // Fold this insert's changes into the set awaiting assignment.
-    const int N = W_det_ * H_det_;
-    or_mask_kernel<<<(N + 255) / 256, 256>>>(d_changed_, d_dirty_accum_, N);
-    CUDA_CHECK_LAST_ERROR();
-    CUDA_CHECK(cudaDeviceSynchronize());
 }
 
 // ---------------------------------------------------------------------------
@@ -479,7 +454,6 @@ void Delaunay::finalise(
         float asgn_ms = 0.f;
         assign_pending_(timings ? &asgn_ms : nullptr);
         if (timings) timings->assign_ms = asgn_ms;
-        CUDA_CHECK(cudaMemset(d_dirty_accum_, 0, (size_t)W_det_ * H_det_ * sizeof(int32_t)));
         pending_ = false;
         // The grids finalise_device()'s buffers were cropped from just moved.
         ++generation_;
@@ -496,7 +470,6 @@ void Delaunay::finalise_device()
     compact_registry_();
     if (pending_) {
         assign_pending_(nullptr);
-        CUDA_CHECK(cudaMemset(d_dirty_accum_, 0, (size_t)W_det_ * H_det_ * sizeof(int32_t)));
         pending_ = false;
     }
     build_outputs_device_();

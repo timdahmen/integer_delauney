@@ -291,48 +291,6 @@ void scatter_compact_kernel(const RawTriangle* __restrict__ src,
 }
 
 // ---------------------------------------------------------------------------
-// Kernel: remap triangle IDs in t_grid (after compaction)
-// ---------------------------------------------------------------------------
-
-__global__
-void remap_tgrid_kernel(int32_t* __restrict__ t_grid, int N,
-                        const int32_t* __restrict__ remap, int remap_size,
-                        int32_t fallback)
-{
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= N) return;
-    int32_t old_tid = t_grid[i];
-    // Already uncovered, out of range, or the triangle did not survive
-    // compaction. The last case is why finalise() can reassign a pixel whose
-    // own neighbourhood never changed: build_reassign_mask_kernel tests for the
-    // fallback directly, since no dilation around changed cells would find it.
-    if (old_tid == NO_TRIANGLE || old_tid >= remap_size
-            || remap[old_tid] == TID_DELETED)
-        t_grid[i] = fallback;
-    else
-        t_grid[i] = remap[old_tid];
-}
-
-//: Clear pixels whose triangle has been retired.
-//:
-//: The counterpart to remap_tgrid_kernel for the incremental path, where ids do
-//: not move: a pixel is either still covered by the triangle it names, or that
-//: triangle is gone and the pixel must be reassigned.
-//: build_reassign_mask_kernel picks these up by testing for NO_TRIANGLE, which
-//: is how a pixel is caught when the change that retired its triangle lay
-//: outside its own search window.
-__global__
-void invalidate_dead_tgrid_kernel(int32_t* __restrict__ t_grid, int N,
-                                  const uint8_t* __restrict__ dead, int n_slots)
-{
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= N) return;
-    int32_t tid = t_grid[i];
-    if (tid == NO_TRIANGLE) return;
-    if (tid >= n_slots || dead[tid]) t_grid[i] = NO_TRIANGLE;
-}
-
-// ---------------------------------------------------------------------------
 // rebuild_centroid_index_ / download_registry_
 // ---------------------------------------------------------------------------
 
@@ -418,11 +376,6 @@ void Delaunay::compact_registry_()
     csr_dirty_ = true;
     edges_dirty_ = true;
 
-    const int N = W_det_ * H_det_;
-    remap_tgrid_kernel<<<(N+255)/256, 256>>>(d_t_grid_, N, d_remap_, old_count,
-                                             NO_TRIANGLE);
-    CUDA_CHECK_LAST_ERROR();
-    CUDA_CHECK(cudaDeviceSynchronize());
 }
 
 // ---------------------------------------------------------------------------
@@ -459,10 +412,9 @@ void Delaunay::rebuild_csr_and_upload_()
         return;
     }
 
-    // Retired slots are skipped: assign_triangles_kernel reaches a triangle
-    // only through this index, so keeping them past d_csr_ptr_[N_] (via the
-    // sentinel tag below) is what keeps a dead slot from ever being tested
-    // against a pixel.
+    // Retired slots are skipped: the readers reach a triangle only through this
+    // index, so keeping them past d_csr_ptr_[N_] (via the sentinel tag below) is
+    // what keeps a dead slot from ever being tested against a point.
     emit_csr_pairs_kernel<<<(n_tri + 255) / 256, 256>>>(
         static_cast<RawTriangle*>(d_raw_buf_), d_dead_, n_tri, N_,
         d_csr_pair_seed_, d_csr_idx_);
@@ -558,15 +510,10 @@ void Delaunay::full_topology_(float* det_ms, float* dedup_ms)
     next_tid_host_ = N_tri;
     rebuild_centroid_index_(N_tri);
 
-    // The CSR is not built here. Its only reader is assign_triangles_kernel,
-    // which runs in assign_pending_, so building it per insert was O(N_tri +
-    // N_seeds) of host work that a deferred round never used.
+    // The CSR is not built here: its readers (the point queries and
+    // nearest_prior_distance) build it on demand, so a deferred round that
+    // never asks pays nothing for it.
     csr_dirty_ = true;
-
-    // Every pixel's assignment is now stale. Marking them invalidated rather
-    // than assigning here lets assign_pending_ pick the mask up like any other
-    // dirty region, and makes a first insert behave like the rest.
-    CUDA_CHECK(cudaMemset(d_t_grid_, SENTINEL_BYTE, (size_t)W_det_ * H_det_ * sizeof(int32_t)));
 }
 
 // ---------------------------------------------------------------------------
@@ -654,14 +601,6 @@ void Delaunay::partial_topology_(float* det_ms, float* dedup_ms)
 
     csr_dirty_ = true;
 
-    // Pixels naming a retired triangle are cleared. Ids did not move, so the
-    // old remap table is unnecessary: the flags say which ids are gone.
-    const int N = W_det_ * H_det_;
-    invalidate_dead_tgrid_kernel<<<(N+255)/256, 256>>>(
-        d_t_grid_, N, d_dead_, next_tid_host_);
-    CUDA_CHECK_LAST_ERROR();
-    CUDA_CHECK(cudaDeviceSynchronize());
-
     // Amortised: holes are cheap to carry but not free to carry forever, and
     // the device buffers are sized for a bounded slot count.
     if (should_compact_()) compact_registry_();
@@ -698,7 +637,4 @@ void Delaunay::reserve_topology_scratch_()
     cub_reserve(cub_new_scan_, [&](void* t, size_t& b, int64_t n) {
         return cub::DeviceScan::ExclusiveSum(t, b, d_new_rank_, d_alt, n);
     }, max_raw);
-    cub_reserve(cub_mask_sum_, [&](void* t, size_t& b, int64_t n) {
-        return cub::DeviceReduce::Sum(t, b, d_mask_, d_num_sel_, n);
-    }, (int64_t)W_det_ * H_det_);
 }
