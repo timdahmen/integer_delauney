@@ -135,6 +135,29 @@ PYBIND11_MODULE(_delauney_cuda, m)
              "that inserts several times before it needs a raster should defer\n"
              "it and call finalise() once.  get_triangles() stays valid in\n"
              "between; the triangulation grid does not.")
+        .def("insert_deferred_device", &PyDelaunay::insert_deferred_device,
+             py::arg("xs"), py::arg("ys"), py::arg("values"), py::arg("n"),
+             "insert_deferred() for seeds already on the device.\n\n"
+             "xs, ys: int32 and values: float32 (or None), each exposing\n"
+             "__cuda_array_interface__; the first n entries of each are inserted.\n"
+             "Validation runs on the device and raises ValueError before the mesh\n"
+             "is touched, exactly as insert_deferred() does.")
+        .def("in_circumsphere_device", &PyDelaunay::in_circumsphere_device,
+             py::arg("xs"), py::arg("ys"), py::arg("ts"), py::arg("n"),
+             "in_circumsphere() for n device-resident query points (int32 xs, ys\n"
+             "and float64 ts). Returns (mask, triangle_ids) as device views valid\n"
+             "until this object's next mutating call.")
+        .def("read_seeds_device", &PyDelaunay::read_seeds_device,
+             py::arg("first"), py::arg("count"), py::arg("xs"), py::arg("ys"),
+             py::arg("values") = py::none(),
+             "Write seeds [first, first + count), insertion order and image\n"
+             "coordinates, into caller-owned device arrays.")
+        .def("sorted_seeds_device", &PyDelaunay::sorted_seeds_device,
+             "(x, y, values) device views of every seed in finalise_device()'s\n"
+             "numbering (x ascending, then y); values is None if the mesh has none.")
+        .def("seed_occupancy", &PyDelaunay::seed_occupancy,
+             "Flat (width * height,) int32 device view: 0 where no seed sits, 1 +\n"
+             "its insertion id where one does.")
         .def("insert_deferred_timed", &PyDelaunay::insert_deferred_timed,
              py::arg("seeds"), py::arg("values") = py::none(),
              "Same as insert_deferred() but returns the timings dict.\n"

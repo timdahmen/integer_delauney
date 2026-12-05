@@ -312,6 +312,33 @@ not, and neither is the triangle content of `get_voronoi_grid()`.
 
 ---
 
+### Device-resident seeds
+
+For a caller that keeps its seeds in device memory, the same operations take and
+return `__cuda_array_interface__` objects and move nothing through the host.
+Device arrays handed in are int32 coordinates (image space), float32 values and
+float64 lifts; returned views are read-only and valid until the mesh's next
+mutating call (`insert*`, `finalise*`, `reset`), after which reading one raises
+`RuntimeError`.
+
+```python
+tri.insert_deferred_device(xs, ys, values_or_None, n)
+mask, tids = tri.in_circumsphere_device(xs, ys, ts, n)      # n <= max_seeds
+tri.read_seeds_device(first, count, out_xs, out_ys, out_values_or_None)
+xs, ys, values = tri.sorted_seeds_device()                   # finalise_device()'s numbering
+occupancy = tri.seed_occupancy()                             # flat (W*H,), 0 or 1 + insertion id
+```
+
+`insert_deferred_device` validates on the device — bounds, a position that
+already holds a seed, a position repeated within the batch — and raises
+`ValueError` with the host overload's messages before the mesh is touched, so a
+rejected batch changes nothing. `read_seeds_device` writes into arrays the
+caller owns. `sorted_seeds_device` lists every seed in the numbering
+`finalise_device()`'s `triangle_verts` and `pixel_seed_ids` use (x ascending,
+then y); `values` is `None` for a mesh built without values.
+
+---
+
 ### `get_triangles`
 
 ```python

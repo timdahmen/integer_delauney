@@ -2,13 +2,16 @@
 // finalise_device() return, get_voronoi_grid(), and the plain getters that
 // download the registry on demand (see download_registry_'s doc comment).
 #include "delaunay.cuh"
+#include "cub_scratch.cuh"
 #include "triangle_detect.cuh"  // RawTriangle
 #include "cuda_check.cuh"
 
 #include <cuda_runtime.h>
+#include <cub/device/device_radix_sort.cuh>
 
 #include <algorithm>
 #include <cstdint>
+#include <stdexcept>
 #include <vector>
 
 // ---------------------------------------------------------------------------
@@ -33,28 +36,94 @@ void Delaunay::ensure_sorted_rank_() const
     sorted_rank_dirty_ = false;
 }
 
+void Delaunay::ensure_host_sorted_rank_() const
+{
+    ensure_sorted_rank_();
+    if (host_rank_valid_) return;
+    h_sorted_rank_.resize(N_);
+    if (N_ > 0)
+        CUDA_CHECK(cudaMemcpy(h_sorted_rank_.data(), d_sorted_rank_,
+                   (size_t)N_ * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    host_rank_valid_ = true;
+}
+
 // ---------------------------------------------------------------------------
 // rebuild_sorted_rank_: internal (insertion) id -> batch (sorted x,y) id
+//
+// A radix sort of the seeds by (x, y), on the device. The packed key is
+// x * H_det + y over the padded coordinates, which orders exactly like (x, y)
+// because y < H_det; seeds are distinct, so the keys are too and the sort needs
+// no tie-break.
 // ---------------------------------------------------------------------------
+
+__global__
+void build_seed_sort_keys_kernel(const int32_t* __restrict__ sx, const int32_t* __restrict__ sy,
+                                 int n, int H_det,
+                                 uint64_t* __restrict__ keys, int32_t* __restrict__ idx)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    keys[i] = (uint64_t)sx[i] * (uint64_t)H_det + (uint64_t)sy[i];
+    idx[i] = i;
+}
+
+//: order[r] is the insertion id of the r-th seed in sorted order. Writes the
+//: inverse (rank of each insertion id) and the seeds and their values gathered
+//: into sorted order, in image coordinates.
+__global__
+void scatter_sorted_seeds_kernel(const int32_t* __restrict__ order, int n, int P,
+                                 const int32_t* __restrict__ sx, const int32_t* __restrict__ sy,
+                                 const float* __restrict__ values,
+                                 int32_t* __restrict__ rank,
+                                 int32_t* __restrict__ out_x, int32_t* __restrict__ out_y,
+                                 float* __restrict__ out_v)
+{
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= n) return;
+    const int id = order[r];
+    rank[id] = r;
+    out_x[r] = sx[id] - P;
+    out_y[r] = sy[id] - P;
+    if (values) out_v[r] = values[id];
+}
 
 void Delaunay::rebuild_sorted_rank_() const
 {
-    std::vector<int32_t> order(N_);
-    for (int i = 0; i < N_; ++i) order[i] = i;
-    std::sort(order.begin(), order.end(), [this](int32_t p, int32_t q) {
-        if (h_sx_[p] != h_sx_[q]) return h_sx_[p] < h_sx_[q];
-        return h_sy_[p] < h_sy_[q];
-    });
+    if (N_ == 0) return;
+    build_seed_sort_keys_kernel<<<(N_ + 255) / 256, 256>>>(
+        d_sx_, d_sy_, N_, H_det_, d_sort_key_in_, d_sort_idx_in_);
+    CUDA_CHECK_LAST_ERROR();
 
-    h_sorted_rank_.assign(N_, 0);
-    for (int rank = 0; rank < N_; ++rank)
-        h_sorted_rank_[order[rank]] = rank;
+    uint64_t* d_keys_out = static_cast<uint64_t*>(d_sort_alt_);
+    cub_run(cub_seed_sort_, [&](void* t, size_t& b, int64_t n) {
+        return cub::DeviceRadixSort::SortPairs(
+            t, b, d_sort_key_in_, d_keys_out, d_sort_idx_in_, d_sort_idx_out_,
+            (int)n, 0, seed_key_bits_);
+    }, N_);
 
-    // Mirrored for crop_pixel_arrays_kernel, which remaps seed ids on the
-    // device instead of walking the padded canvas back through the host.
-    if (N_ > 0)
-        CUDA_CHECK(cudaMemcpy(d_sorted_rank_, h_sorted_rank_.data(),
-                   (size_t)N_ * sizeof(int32_t), cudaMemcpyHostToDevice));
+    scatter_sorted_seeds_kernel<<<(N_ + 255) / 256, 256>>>(
+        d_sort_idx_out_, N_, P_, d_sx_, d_sy_, have_values_ ? d_values_ : nullptr,
+        d_sorted_rank_, d_sorted_x_, d_sorted_y_, d_sorted_val_);
+    CUDA_CHECK_LAST_ERROR();
+}
+
+void Delaunay::reserve_seed_sort_scratch_()
+{
+    uint64_t* d_keys_out = static_cast<uint64_t*>(d_sort_alt_);
+    cub_reserve(cub_seed_sort_, [&](void* t, size_t& b, int64_t n) {
+        return cub::DeviceRadixSort::SortPairs(
+            t, b, d_sort_key_in_, d_keys_out, d_sort_idx_in_, d_sort_idx_out_,
+            (int)n, 0, seed_key_bits_);
+    }, max_seeds_);
+}
+
+void Delaunay::sorted_seeds_device(const int32_t** d_x, const int32_t** d_y,
+                                   const float** d_v) const
+{
+    ensure_sorted_rank_();
+    *d_x = d_sorted_x_;
+    *d_y = d_sorted_y_;
+    *d_v = d_sorted_val_;
 }
 
 int32_t Delaunay::translate_to_sorted_rank_(int32_t internal) const
@@ -69,7 +138,7 @@ int32_t Delaunay::translate_to_sorted_rank_(int32_t internal) const
 
 void Delaunay::build_tri_map_(std::vector<TriangleEntry>& tri_map_out) const
 {
-    ensure_sorted_rank_();
+    ensure_host_sorted_rank_();
 
     // Every caller of build_tri_map_ (build_outputs_, build_outputs_device_)
     // runs it right after compact_registry_(), so the registry is already
@@ -97,7 +166,7 @@ void Delaunay::build_outputs_(std::vector<TriangleEntry>& tri_map_out,
                                          std::vector<int32_t>& tgrid_out) const
 {
     build_tri_map_(tri_map_out);
-    ensure_sorted_rank_();
+    ensure_host_sorted_rank_();
     const int N     = W_ * H_;
     const int N_det = W_det_ * H_det_;
 
@@ -180,7 +249,7 @@ void Delaunay::build_outputs_device_() const
     dim3 block(16, 16);
     dim3 grid_dim((W_ + 15) / 16, (H_ + 15) / 16);
     crop_pixel_arrays_kernel<<<grid_dim, block>>>(
-        d_grid_, d_t_grid_, d_sorted_rank_, (int)h_sorted_rank_.size(),
+        d_grid_, d_t_grid_, d_sorted_rank_, N_,
         W_, H_, P_, W_det_,
         d_pixel_tids_, d_pixel_seed_ids_, d_outside_mask_);
     CUDA_CHECK_LAST_ERROR();
@@ -188,7 +257,7 @@ void Delaunay::build_outputs_device_() const
     if (n_live_ > 0) {
         build_triangle_verts_kernel<<<(n_live_ + 255) / 256, 256>>>(
             static_cast<RawTriangle*>(d_raw_buf_), n_live_,
-            d_sorted_rank_, (int)h_sorted_rank_.size(), d_triangle_verts_);
+            d_sorted_rank_, N_, d_triangle_verts_);
         // No sync here by design -- see the device-handoff plan's "stream
         // discipline" note: both extensions share the implicit default
         // stream, so a later kernel reading these buffers is guaranteed to
@@ -205,7 +274,7 @@ void Delaunay::build_outputs_device_() const
 
 void Delaunay::get_voronoi_grid(std::vector<int32_t>& out) const
 {
-    ensure_sorted_rank_();
+    ensure_host_sorted_rank_();
     const int N     = W_ * H_;
     const int N_det = W_det_ * H_det_;
     out.resize(N * 2);
@@ -251,17 +320,51 @@ void Delaunay::get_triangles(std::vector<TriangleEntry>& out) const
 
 void Delaunay::get_seeds(std::vector<int32_t>& out) const
 {
-    // Already on the host and in insertion order: the registry keeps them so
-    // rebuild_sorted_rank_ and the outputs can read them, so this is a copy
-    // rather than a transfer.
+    // Downloaded: the registry lives on the device. A cold path -- refinement's
+    // read-back and debugging.
+    std::vector<int32_t> sx(N_), sy(N_);
+    if (N_ > 0) {
+        CUDA_CHECK(cudaMemcpy(sx.data(), d_sx_, (size_t)N_ * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(sy.data(), d_sy_, (size_t)N_ * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    }
     out.resize((size_t)N_ * 2);
     for (int i = 0; i < N_; ++i) {
-        out[(size_t)i * 2]     = h_sx_[i];
-        out[(size_t)i * 2 + 1] = h_sy_[i];
+        out[(size_t)i * 2]     = sx[i] - P_;
+        out[(size_t)i * 2 + 1] = sy[i] - P_;
     }
 }
 
 void Delaunay::get_values(std::vector<float>& out) const
 {
-    out.assign(h_values_.begin(), h_values_.end());
+    out.clear();
+    if (!have_values_ || N_ == 0) return;
+    out.resize(N_);
+    CUDA_CHECK(cudaMemcpy(out.data(), d_values_, (size_t)N_ * sizeof(float),
+               cudaMemcpyDeviceToHost));
+}
+
+__global__
+void read_seeds_kernel(const int32_t* __restrict__ sx, const int32_t* __restrict__ sy,
+                       const float* __restrict__ values, int first, int count, int P,
+                       int32_t* __restrict__ out_x, int32_t* __restrict__ out_y,
+                       float* __restrict__ out_v)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    out_x[i] = sx[first + i] - P;
+    out_y[i] = sy[first + i] - P;
+    if (out_v) out_v[i] = values[first + i];
+}
+
+void Delaunay::read_seeds_device(int first, int count, int32_t* d_x, int32_t* d_y,
+                                 float* d_v) const
+{
+    if (first < 0 || count < 0 || first + count > N_)
+        throw std::invalid_argument("read_seeds_device: range outside the inserted seeds");
+    if (d_v && !have_values_)
+        throw std::logic_error("read_seeds_device: the mesh holds no values");
+    if (count == 0) return;
+    read_seeds_kernel<<<(count + 255) / 256, 256>>>(
+        d_sx_, d_sy_, d_values_, first, count, P_, d_x, d_y, d_v);
+    CUDA_CHECK_LAST_ERROR();
 }

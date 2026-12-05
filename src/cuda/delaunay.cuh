@@ -81,6 +81,23 @@ public:
         InsertTimings*          timings = nullptr,
         const std::vector<float>*   new_values = nullptr);
 
+    // insert_deferred() for seeds that already sit in device memory: d_xs/d_ys
+    // are k image-space coordinates, d_values (may be null) k field samples.
+    // Nothing is downloaded except one error word.
+    //
+    // Validation (bounds, a position already holding a seed, a position
+    // repeated within the batch) runs on the device against a per-pixel
+    // occupancy grid and throws std::invalid_argument exactly as the host
+    // overload does, before anything is mutated, so a rejected batch leaves the
+    // mesh as it was. The host overload uploads and calls this.
+    void insert_deferred_device(const int32_t* d_xs, const int32_t* d_ys,
+                                const float* d_values, int k,
+                                InsertTimings* timings = nullptr);
+
+    // 1 + insertion id at every pixel holding a seed, 0 elsewhere; (W*H),
+    // indexed y * W + x. Valid until generation() next changes.
+    const int32_t* device_seed_occupancy() const { return d_occ_; }
+
     // Assigns pixels for everything deferred since the last finalise, then
     // materialises the outputs.  Chooses a masked or a full assignment by
     // whichever covers less work, so a small accumulated change stays cheap and
@@ -232,9 +249,31 @@ public:
                          std::vector<uint8_t>& mask_out,
                          std::vector<int32_t>& tid_out);
 
+    //: As in_circumsphere(), for query points already on the device: d_qx/d_qy
+    //: are n image-space coordinates and d_qt the n lifts, n <= max_seeds().
+    //: The answers stay on the device, in device_query_mask() (uint8, 1 = inside)
+    //: and device_query_tid() (int32, NO_TRIANGLE where no triangle was found),
+    //: valid until the next query or mutating call.
+    void in_circumsphere_device(const int32_t* d_qx, const int32_t* d_qy,
+                                const double* d_qt, int n);
+    const uint8_t* device_query_mask() const { return d_query_mask_; }
+    const int32_t* device_query_tid()  const { return d_query_tid_; }
+
+    //: Seeds [first, first + count) in insertion order, image coordinates,
+    //: written into caller-owned device arrays; d_v may be null.
+    void read_seeds_device(int first, int count, int32_t* d_x, int32_t* d_y,
+                           float* d_v) const;
+
+    //: Every seed in the batch pipeline's numbering (x ascending, y ascending),
+    //: image coordinates, plus the scalar field in the same order. Valid until
+    //: generation() next changes; the numbering is the one finalise_device()'s
+    //: triangle_verts and pixel_seed_ids use.
+    void sorted_seeds_device(const int32_t** d_x, const int32_t** d_y,
+                             const float** d_v) const;
+
     // internal insertion-order id -> batch pipeline's sorted (x asc, y asc) id
     const std::vector<int32_t>& sorted_rank() const
-    { ensure_sorted_rank_(); return h_sorted_rank_; }
+    { ensure_host_sorted_rank_(); return h_sorted_rank_; }
 
     void get_voronoi_grid(std::vector<int32_t>& out) const;
     int  seed_count()    const { return N_; }
@@ -243,6 +282,7 @@ public:
     int  border_padding() const { return P_; }
     int  max_seeds()     const { return max_seeds_; }
     bool has_pending()   const { return pending_; }
+    bool has_values()    const { return have_values_; }
 
 private:
     int W_, H_, N_, max_seeds_;
@@ -350,6 +390,17 @@ private:
     int64_t* d_mid_keys_ = nullptr;    // (max_seeds) packed midpoint pixel + edge index
     int32_t* d_mid_count_ = nullptr;   // (1)
     float*   d_prior_dist_ = nullptr;  // (max_seeds) nearest_prior_distance() output
+    // ---- seed registry on the device ----
+    int32_t* d_occ_ = nullptr;         // (W*H) 0 free, 1 + id at a seed, -1 claimed by the batch in flight
+    int32_t* d_error_ = nullptr;       // (1) validation verdict of an insert
+    // Seeds in sorted (x, y) order, the sort's input keys and its index payloads.
+    int32_t* d_sorted_x_ = nullptr;    // (max_seeds)
+    int32_t* d_sorted_y_ = nullptr;    // (max_seeds)
+    float*   d_sorted_val_ = nullptr;  // (max_seeds)
+    uint64_t* d_sort_key_in_ = nullptr; // (max_seeds)
+    int32_t* d_sort_idx_in_ = nullptr;  // (max_seeds)
+    int32_t* d_sort_idx_out_ = nullptr; // (max_seeds)
+    int      seed_key_bits_ = 0;        // bits of the packed (x, y) sort key
     // Output side of the CUB sorts, selects and scans below (8-byte slots, 12 per
     // max_seed): the sorts are not in place, and every user finishes with the
     // buffer before the next one starts.
@@ -361,7 +412,8 @@ private:
     int32_t* d_num_sel_ = nullptr;     // (1) a count written by a CUB call or a counting kernel
     mutable CubTemp cub_edge_sort_, cub_edge_unique_, cub_score_sort_, cub_mid_sort_,
                     cub_mid_unique_, cub_stale_select_, cub_remap_scan_, cub_csr_sort_,
-                    cub_raw_sort_, cub_raw_unique_, cub_new_scan_, cub_mask_sum_;
+                    cub_raw_sort_, cub_raw_unique_, cub_new_scan_, cub_mask_sum_,
+                    cub_seed_sort_;
     int      tiles_x_, tiles_y_;
     // d_centroid_index_'s dimensions: 3x the padded canvas per axis, since it
     // is indexed by an unrounded x3-scaled coordinate sum. See d_centroid_index_.
@@ -378,6 +430,9 @@ private:
     // that a deferred round never read; they are now rebuilt on demand.
     bool             csr_dirty_;
     mutable bool     sorted_rank_dirty_;
+    // h_sorted_rank_ holds the current ranks. The host copy exists for the host
+    // output builders only; the device path never downloads it.
+    mutable bool     host_rank_valid_ = false;
     // The deduplicated edge list, cached in d_edge_keys_. get_edges,
     // edge_scores and select_midpoints all index it, so they must see one
     // list; rebuilding it per call would also sort 3T keys three times a round.
@@ -401,19 +456,13 @@ private:
     // than once per insert.
     int                                    n_live_;
 
-    // ---- host-side seed registry ----
-    std::vector<int32_t>            h_sx_, h_sy_;
-    // Mirrored rather than read back: the values pass through the host on
-    // their way in, so keeping them costs a copy and saves a transfer.
-    std::vector<float>              h_values_;
-    std::unordered_set<uint64_t>    h_seed_set_;   // fast duplicate check
-
     // Internal seed ids are assigned in INSERTION order, because previously
     // inserted seeds must keep their ids for the incremental device state
     // (d_grid_, d_t_grid_, the triangle registry and the CSR) to stay valid.
     // The batch pipeline instead numbers seeds in sorted (x asc, y asc) order.
-    // h_sorted_rank_[internal_id] gives that sorted id, and outputs are
+    // d_sorted_rank_[internal_id] gives that sorted id, and outputs are
     // translated through it so both pipelines expose the same numbering.
+    // h_sorted_rank_ is its host copy, filled on demand for the host builders.
     mutable std::vector<int32_t>    h_sorted_rank_;
 
     // ---- private helpers ----
@@ -426,8 +475,10 @@ private:
     // Size every CubTemp above from the construction bounds.
     void reserve_field_scratch_();
     void reserve_topology_scratch_();
+    void reserve_seed_sort_scratch_();
     void rebuild_sorted_rank_() const;
     void ensure_sorted_rank_() const;
+    void ensure_host_sorted_rank_() const;
     void ensure_csr_();
     void run_bfs_(float* bfs_ms_out, int* iters_out = nullptr);
     // Topology only: detect + dedup + registry + CSR. Pixel assignment is
@@ -438,9 +489,9 @@ private:
     // (nullptr for the whole grid); returns the surviving count. The one part
     // full_topology_ and partial_topology_ do identically, aside from that scope.
     int  detect_and_dedup_(const int32_t* mask, float* detect_ms, float* dedup_ms);
-    // Registration + seed write + BFS, shared by insert() and insert_deferred().
-    void apply_batch_(const std::vector<int32_t>& new_xs,
-                      const std::vector<int32_t>& new_ys,
+    // Validation + registration + seed write + BFS, shared by every insert.
+    void apply_batch_(const int32_t* d_xs, const int32_t* d_ys,
+                      const float* d_values, int k,
                       float* bfs_ms_out, int* iters_out = nullptr);
     // Pixel assignment over d_dirty_accum_, masked or full by measured cost.
     void assign_pending_(float* assign_ms);

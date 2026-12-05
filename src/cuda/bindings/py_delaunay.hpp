@@ -39,6 +39,76 @@ public:
         impl_.insert_deferred(xs, ys, nullptr, &vals);
     }
 
+    // insert_deferred() for seeds already on the device: xs/ys are int32 and
+    // values float32 (or None), each exposing __cuda_array_interface__, n the
+    // number of seeds to take from the front of each.
+    void insert_deferred_device(const py::object& xs, const py::object& ys,
+                                const py::object& values, int n)
+    {
+        const int32_t* d_x = device_ptr_from_cai<int32_t>(xs, "<i4", n, "xs");
+        const int32_t* d_y = device_ptr_from_cai<int32_t>(ys, "<i4", n, "ys");
+        const float* d_v = values.is_none()
+            ? nullptr : device_ptr_from_cai<float>(values, "<f4", n, "values");
+        impl_.insert_deferred_device(d_x, d_y, d_v, n, nullptr);
+    }
+
+    // In-circumsphere test for n device-resident query points; returns
+    // (mask, triangle_ids) as views onto this object's own memory, valid until
+    // its next mutating call.
+    py::tuple in_circumsphere_device(const py::object& xs, const py::object& ys,
+                                     const py::object& ts, int n)
+    {
+        impl_.in_circumsphere_device(
+            device_ptr_from_cai<int32_t>(xs, "<i4", n, "xs"),
+            device_ptr_from_cai<int32_t>(ys, "<i4", n, "ys"),
+            device_ptr_from_cai<double>(ts, "<f8", n, "ts"), n);
+        py::object self = py::cast(this, py::return_value_policy::reference);
+        const uint64_t gen = impl_.generation();
+        return py::make_tuple(
+            py::cast(PyDeviceArrayView(self, &impl_, impl_.device_query_mask(), n, "|u1", gen)),
+            py::cast(PyDeviceArrayView(self, &impl_, impl_.device_query_tid(), n, "<i4", gen)));
+    }
+
+    // Seeds [first, first + count) in insertion order, written into the
+    // caller's device arrays (int32 x, int32 y, and float32 values or None).
+    void read_seeds_device(int first, int count, const py::object& xs,
+                           const py::object& ys, const py::object& values)
+    {
+        impl_.read_seeds_device(
+            first, count,
+            device_ptr_from_cai<int32_t>(xs, "<i4", count, "xs"),
+            device_ptr_from_cai<int32_t>(ys, "<i4", count, "ys"),
+            values.is_none() ? nullptr
+                             : device_ptr_from_cai<float>(values, "<f4", count, "values"));
+    }
+
+    // Every seed in finalise_device()'s numbering, as (x, y, values) views; the
+    // values view is None when the mesh holds none.
+    py::tuple sorted_seeds_device()
+    {
+        const int32_t* d_x; const int32_t* d_y; const float* d_v;
+        impl_.sorted_seeds_device(&d_x, &d_y, &d_v);
+        py::object self = py::cast(this, py::return_value_policy::reference);
+        const uint64_t gen = impl_.generation();
+        const py::ssize_t n = impl_.seed_count();
+        py::object values = impl_.has_values()
+            ? py::cast(PyDeviceArrayView(self, &impl_, d_v, n, "<f4", gen)) : py::none();
+        return py::make_tuple(
+            py::cast(PyDeviceArrayView(self, &impl_, d_x, n, "<i4", gen)),
+            py::cast(PyDeviceArrayView(self, &impl_, d_y, n, "<i4", gen)),
+            values);
+    }
+
+    // Per-pixel seed occupancy (0 free, 1 + insertion id at a seed), flat
+    // (width * height,), indexed y * width + x.
+    py::object seed_occupancy()
+    {
+        py::object self = py::cast(this, py::return_value_policy::reference);
+        return py::cast(PyDeviceArrayView(
+            self, &impl_, impl_.device_seed_occupancy(),
+            (py::ssize_t)impl_.width() * impl_.height(), "<i4", impl_.generation()));
+    }
+
     py::dict insert_deferred_timed(const py::object& seeds_obj,
                                    const py::object& values_obj)
     {

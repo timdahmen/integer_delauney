@@ -15,6 +15,23 @@
 
 namespace py = pybind11;
 
+// The device pointer behind an object exposing __cuda_array_interface__, after
+// checking its dtype and that it holds at least `min_count` elements. Reading
+// the attribute is what triggers a producer's staleness check, if it has one.
+template <typename T>
+inline T* device_ptr_from_cai(const py::object& obj, const char* typestr,
+                              py::ssize_t min_count, const char* name)
+{
+    py::dict cai = obj.attr("__cuda_array_interface__");
+    if (cai["typestr"].cast<std::string>() != typestr)
+        throw std::invalid_argument(std::string(name) + ": expected dtype " + typestr);
+    py::tuple shape = cai["shape"];
+    if (shape.size() != 1 || shape[0].cast<py::ssize_t>() < min_count)
+        throw std::invalid_argument(std::string(name) + ": too few elements");
+    py::tuple data = cai["data"];
+    return reinterpret_cast<T*>(data[0].cast<uintptr_t>());
+}
+
 // Sentinel for a border_padding argument meaning "use the library default" --
 // the int-typed spelling of the reference's border_padding=None.
 static constexpr int AUTO_BORDER_PADDING = -1;

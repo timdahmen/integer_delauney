@@ -45,7 +45,6 @@
 
 #include <cstdint>
 #include <stdexcept>
-#include <unordered_set>
 #include <vector>
 
 // Defined in delaunay_voronoi.cu and delaunay_assign.cu respectively;
@@ -76,6 +75,8 @@ Delaunay::Delaunay(int width, int height, int max_seeds,
     H_det_ = H_ + 2 * P_;
 
     const int N = W_det_ * H_det_;
+    seed_key_bits_ = 1;
+    while ((uint64_t(1) << seed_key_bits_) < uint64_t(N)) ++seed_key_bits_;
     tiles_x_ = (W_det_ + MASK_TILE - 1) / MASK_TILE;
     tiles_y_ = (H_det_ + MASK_TILE - 1) / MASK_TILE;
     // 3x resolution per axis: see d_centroid_index_'s doc comment.
@@ -142,6 +143,15 @@ Delaunay::Delaunay(int width, int height, int max_seeds,
         CUDA_CHECK(cudaMalloc(&d_query_mask_,   (size_t)max_seeds      * sizeof(uint8_t)));
         CUDA_CHECK(cudaMalloc(&d_query_tid_,    (size_t)max_seeds      * sizeof(int32_t)));
         CUDA_CHECK(cudaMalloc(&d_num_sel_,      1                      * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_occ_,          (size_t)W_ * H_        * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_error_,        1                      * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_sorted_x_,     (size_t)max_seeds      * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_sorted_y_,     (size_t)max_seeds      * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_sorted_val_,   (size_t)max_seeds      * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_sort_key_in_,  (size_t)max_seeds      * sizeof(uint64_t)));
+        CUDA_CHECK(cudaMalloc(&d_sort_idx_in_,  (size_t)max_seeds      * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_sort_idx_out_, (size_t)max_seeds      * sizeof(int32_t)));
+        CUDA_CHECK(cudaMemset(d_occ_, 0,        (size_t)W_ * H_        * sizeof(int32_t)));
         CUDA_CHECK(cudaMemset(d_dead_, 0,       (size_t)max_seeds * 4  * sizeof(uint8_t)));
         // Three edge keys per triangle, over the same triangle bound as d_stale_.
         CUDA_CHECK(cudaMalloc(&d_edge_keys_,    (size_t)max_seeds * 4 * 3 * sizeof(int64_t)));
@@ -156,6 +166,7 @@ Delaunay::Delaunay(int width, int height, int max_seeds,
                    (size_t)centroid_index_w_ * centroid_index_h_ * sizeof(int32_t)));
         reserve_field_scratch_();
         reserve_topology_scratch_();
+        reserve_seed_sort_scratch_();
     } catch (...) {
         free_device_buffers_();
         throw;
@@ -179,6 +190,7 @@ void Delaunay::reset()
     CUDA_CHECK(cudaMemset(d_dirty_accum_, 0, (size_t)N  * sizeof(int32_t)));
     CUDA_CHECK(cudaMemset(d_centroid_index_, SENTINEL_BYTE,
                (size_t)centroid_index_w_ * centroid_index_h_ * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(d_occ_, 0, (size_t)W_ * H_ * sizeof(int32_t)));
 
     // d_changed_ and d_dead_ are not cleared here (unlike the constructor):
     // both are unconditionally overwritten before being read by the insert
@@ -194,10 +206,7 @@ void Delaunay::reset()
     have_values_ = false;
     ++generation_;
 
-    h_sx_.clear();
-    h_sy_.clear();
-    h_values_.clear();
-    h_seed_set_.clear();
+    host_rank_valid_ = false;
     h_sorted_rank_.clear();
 }
 
@@ -220,10 +229,15 @@ void Delaunay::free_device_buffers_() noexcept
     CUDA_CHECK_NOTHROW(cudaFree(d_mid_keys_)); CUDA_CHECK_NOTHROW(cudaFree(d_mid_count_));
     CUDA_CHECK_NOTHROW(cudaFree(d_prior_dist_));
     CUDA_CHECK_NOTHROW(cudaFree(d_sort_alt_)); CUDA_CHECK_NOTHROW(cudaFree(d_num_sel_));
+    CUDA_CHECK_NOTHROW(cudaFree(d_occ_)); CUDA_CHECK_NOTHROW(cudaFree(d_error_));
+    CUDA_CHECK_NOTHROW(cudaFree(d_sorted_x_)); CUDA_CHECK_NOTHROW(cudaFree(d_sorted_y_));
+    CUDA_CHECK_NOTHROW(cudaFree(d_sorted_val_)); CUDA_CHECK_NOTHROW(cudaFree(d_sort_key_in_));
+    CUDA_CHECK_NOTHROW(cudaFree(d_sort_idx_in_)); CUDA_CHECK_NOTHROW(cudaFree(d_sort_idx_out_));
     CUDA_CHECK_NOTHROW(cudaFree(d_query_t_)); CUDA_CHECK_NOTHROW(cudaFree(d_query_mask_)); CUDA_CHECK_NOTHROW(cudaFree(d_query_tid_));
     for (CubTemp* t : {&cub_edge_sort_, &cub_edge_unique_, &cub_score_sort_, &cub_mid_sort_,
                        &cub_mid_unique_, &cub_stale_select_, &cub_remap_scan_, &cub_csr_sort_,
-                       &cub_raw_sort_, &cub_raw_unique_, &cub_new_scan_, &cub_mask_sum_})
+                       &cub_raw_sort_, &cub_raw_unique_, &cub_new_scan_, &cub_mask_sum_,
+                       &cub_seed_sort_})
         cub_free(*t);
     CUDA_CHECK_NOTHROW(cudaFree(d_updated_flag_)); CUDA_CHECK_NOTHROW(cudaFree(d_mask_));
     CUDA_CHECK_NOTHROW(cudaFree(d_dirty_accum_));  CUDA_CHECK_NOTHROW(cudaFree(d_tile_dirty_)); CUDA_CHECK_NOTHROW(cudaFree(d_count_));
@@ -250,69 +264,111 @@ void Delaunay::free_device_buffers_() noexcept
     d_dirty_accum_ = d_tile_dirty_ = d_count_ = nullptr;
     d_stale_ = nullptr;
     d_tri_count_ = d_seed_stage_ = d_remap_ = d_edge_out_ = nullptr;
+    d_occ_ = d_error_ = d_sorted_x_ = d_sorted_y_ = d_sort_idx_in_ = d_sort_idx_out_ = nullptr;
+    d_sorted_val_ = nullptr;
+    d_sort_key_in_ = nullptr;
 }
 
 // ---------------------------------------------------------------------------
 // insert
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Seed validation and registration kernels
+//
+// A batch is validated on the device against d_occ_, a per-pixel record of
+// which pixels hold a seed. Each batch member claims its pixel with a
+// compare-and-swap from 0 to -1: failing means the pixel holds a seed already
+// (> 0) or another member of this batch claimed it first (-1). A rejected batch
+// has its claims released, so the mesh is exactly as it was before the call.
+// ---------------------------------------------------------------------------
+
+static constexpr int32_t SEED_ERR_BOUNDS    = 1;
+static constexpr int32_t SEED_ERR_EXISTS    = 2;
+static constexpr int32_t SEED_ERR_IN_BATCH  = 4;
+
+__global__
+void claim_seeds_kernel(const int32_t* __restrict__ xs, const int32_t* __restrict__ ys,
+                        int k, int W, int H,
+                        int32_t* __restrict__ occ, int32_t* __restrict__ error)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= k) return;
+    const int x = xs[i], y = ys[i];
+    if (x < 0 || x >= W || y < 0 || y >= H) { atomicOr(error, SEED_ERR_BOUNDS); return; }
+    const int32_t old = atomicCAS(&occ[(size_t)y * W + x], 0, -1);
+    if (old > 0)       atomicOr(error, SEED_ERR_EXISTS);
+    else if (old < 0)  atomicOr(error, SEED_ERR_IN_BATCH);
+}
+
+__global__
+void release_claims_kernel(const int32_t* __restrict__ xs, const int32_t* __restrict__ ys,
+                           int k, int W, int H, int32_t* __restrict__ occ)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= k) return;
+    const int x = xs[i], y = ys[i];
+    if (x < 0 || x >= W || y < 0 || y >= H) return;
+    atomicCAS(&occ[(size_t)y * W + x], -1, 0);
+}
+
+//: Moves a validated batch into the registry: positions shifted onto the padded
+//: canvas, the values, and the occupancy record of each seed's insertion id.
+__global__
+void register_seeds_kernel(const int32_t* __restrict__ xs, const int32_t* __restrict__ ys,
+                           const float* __restrict__ values, int k, int base, int P, int W,
+                           int32_t* __restrict__ sx, int32_t* __restrict__ sy,
+                           float* __restrict__ out_values, int32_t* __restrict__ occ)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= k) return;
+    const int x = xs[i], y = ys[i];
+    sx[base + i] = x + P;
+    sy[base + i] = y + P;
+    if (values) out_values[base + i] = values[i];
+    occ[(size_t)y * W + x] = base + i + 1;
+}
+
 void Delaunay::apply_batch_(
-    const std::vector<int32_t>& new_xs,
-    const std::vector<int32_t>& new_ys,
+    const int32_t* d_xs, const int32_t* d_ys, const float* d_values, int k,
     float* bfs_ms_out, int* iters_out)
 {
-    int k = (int)new_xs.size();
-
     if (N_ + k > max_seeds_)
         throw std::invalid_argument("insert would exceed max_seeds capacity");
 
-    // Validate bounds
-    for (int i = 0; i < k; ++i)
-        if (new_xs[i] < 0 || new_xs[i] >= W_ || new_ys[i] < 0 || new_ys[i] >= H_)
+    // Claim pixels and read the verdict. The read is the one synchronisation
+    // this validation costs; it must precede any mutation so a rejected batch
+    // leaves the mesh untouched.
+    CUDA_CHECK(cudaMemset(d_error_, 0, sizeof(int32_t)));
+    claim_seeds_kernel<<<(k + 255) / 256, 256>>>(d_xs, d_ys, k, W_, H_, d_occ_, d_error_);
+    CUDA_CHECK_LAST_ERROR();
+    int32_t error = 0;
+    CUDA_CHECK(cudaMemcpy(&error, d_error_, sizeof(int32_t), cudaMemcpyDeviceToHost));
+    if (error) {
+        release_claims_kernel<<<(k + 255) / 256, 256>>>(d_xs, d_ys, k, W_, H_, d_occ_);
+        CUDA_CHECK_LAST_ERROR();
+        CUDA_CHECK(cudaDeviceSynchronize());
+        if (error & SEED_ERR_BOUNDS)
             throw std::invalid_argument("seed coordinate out of bounds");
-
-    // Duplicate checks, within the batch and against existing seeds, both
-    // through a hash set: an O(k^2) pairwise check would be invisible for the
-    // handful of seeds the tests insert but quadratic for the thousands a
-    // refinement round adds.
-    {
-        std::unordered_set<uint64_t> batch_seen;
-        batch_seen.reserve(k * 2);
-        for (int i = 0; i < k; ++i) {
-            uint64_t key = pack_xy_(new_xs[i], new_ys[i]);
-            if (!batch_seen.insert(key).second)
-                throw std::invalid_argument("duplicate seed positions within batch");
-            if (h_seed_set_.count(key))
-                throw std::invalid_argument("seed position already exists");
-        }
+        if (error & SEED_ERR_EXISTS)
+            throw std::invalid_argument("seed position already exists");
+        throw std::invalid_argument("duplicate seed positions within batch");
     }
 
     // Register seeds. New ids are always the contiguous range starting at
     // the old N_ -- write_seeds_kernel computes them from its own thread
     // index rather than needing them uploaded.
-    for (int i = 0; i < k; ++i) {
-        h_sx_.push_back(new_xs[i]);
-        h_sy_.push_back(new_ys[i]);
-        h_seed_set_.insert(pack_xy_(new_xs[i], new_ys[i]));
-    }
+    // Seed positions go onto the padded canvas: every device grid is in padded
+    // coordinates, so the seed coordinates the kernels compare against must be
+    // too.
+    register_seeds_kernel<<<(k + 255) / 256, 256>>>(
+        d_xs, d_ys, d_values, k, N_, P_, W_, d_sx_, d_sy_, d_values_, d_occ_);
+    CUDA_CHECK_LAST_ERROR();
     N_ += k;
-    // Not rebuilt here. h_sorted_rank_ is read only by build_outputs_ and
-    // get_voronoi_grid, so an O(N log N) sort of every seed on every insert
-    // was work no deferred round could observe.
+    // Not rebuilt here: the sorted ranks are read only by the output builders,
+    // so a deferred round never pays for them.
     sorted_rank_dirty_ = true;
-
-    // Upload new seed positions, shifted onto the padded canvas: every device
-    // grid is in padded coordinates, so the seed coordinates the kernels
-    // compare against must be too. The host copies stay unpadded, which is what
-    // rebuild_sorted_rank_ and the outputs want -- and a uniform shift preserves
-    // lexicographic order, so the sorted ids are the same either way.
-    std::vector<int32_t> padded_xs(k), padded_ys(k);
-    for (int i = 0; i < k; ++i) {
-        padded_xs[i] = new_xs[i] + P_;
-        padded_ys[i] = new_ys[i] + P_;
-    }
-    CUDA_CHECK(cudaMemcpy(d_sx_ + N_ - k, padded_xs.data(), k * sizeof(int32_t), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_sy_ + N_ - k, padded_ys.data(), k * sizeof(int32_t), cudaMemcpyHostToDevice));
+    host_rank_valid_ = false;
 
     // Reset change accumulator before writing seeds (so seed positions
     // are the first entries in d_changed_ — necessary for partial_topology_
@@ -322,10 +378,7 @@ void Delaunay::apply_batch_(
     CUDA_CHECK(cudaMemset(d_changed_, 0, (size_t)W_det_ * H_det_ * sizeof(int32_t)));
 
     // Write seeds into grid (also marks seed cells in d_changed_). Reads
-    // straight from d_sx_/d_sy_'s tail (just uploaded above) instead of a
-    // separate d_seed_stage_ copy of the same values -- there is no layout
-    // reason write_seeds_kernel needs its own staged copy, it only ever
-    // reads xs[i]/ys[i] independently per thread.
+    // straight from d_sx_/d_sy_'s tail, just registered above.
     write_seeds_kernel<<<(k+255)/256, 256>>>(
         d_grid_, d_changed_, W_det_, d_sx_ + N_ - k, d_sy_ + N_ - k, N_ - k, k);
     CUDA_CHECK_LAST_ERROR();
@@ -354,34 +407,50 @@ void Delaunay::insert_deferred(
     if (new_values && new_values->size() != new_xs.size())
         throw std::invalid_argument(
             "values must have one entry per seed in the batch");
-    const int seeds_before = N_;
-    int k = (int)new_xs.size();
+    if (new_xs.size() != new_ys.size())
+        throw std::invalid_argument("x and y must be the same length");
+    const int k = (int)new_xs.size();
     if (k == 0) return;
+    if (N_ + k > max_seeds_)
+        throw std::invalid_argument("insert would exceed max_seeds capacity");
 
-    // Invalidates any finalise_device() view outstanding from before this
-    // call: the source grids it read are about to change under it.
-    ++generation_;
+    // The seed staging buffer holds one batch: x, then y, then the values.
+    int32_t* d_x = d_seed_stage_;
+    int32_t* d_y = d_seed_stage_ + max_seeds_;
+    float*   d_v = reinterpret_cast<float*>(d_seed_stage_ + 2 * (size_t)max_seeds_);
+    CUDA_CHECK(cudaMemcpy(d_x, new_xs.data(), (size_t)k * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_y, new_ys.data(), (size_t)k * sizeof(int32_t), cudaMemcpyHostToDevice));
+    const bool with_values = new_values && !new_values->empty();
+    if (with_values)
+        CUDA_CHECK(cudaMemcpy(d_v, new_values->data(), (size_t)k * sizeof(float),
+                   cudaMemcpyHostToDevice));
+    insert_deferred_device(d_x, d_y, with_values ? d_v : nullptr, k, timings);
+}
 
-    bool is_first = (N_ == 0);
+void Delaunay::insert_deferred_device(
+    const int32_t* d_xs, const int32_t* d_ys, const float* d_values, int k,
+    InsertTimings* timings)
+{
+    if (k <= 0) return;
+
+    const bool is_first = (N_ == 0);
 
     float bfs_ms = 0.f;
     int bfs_iters = 0;
-    apply_batch_(new_xs, new_ys, timings ? &bfs_ms : nullptr,
+    apply_batch_(d_xs, d_ys, d_values, k, timings ? &bfs_ms : nullptr,
                  timings ? &bfs_iters : nullptr);
+    // Invalidates any finalise_device() view outstanding from before this
+    // call: the source grids it read have just changed under it. Bumped after
+    // validation, so a rejected batch leaves every view valid.
+    ++generation_;
     if (timings) { timings->bfs_ms = bfs_ms; timings->bfs_iters = bfs_iters; }
+    if (d_values) have_values_ = true;
 
     float det_ms = 0.f, dup_ms = 0.f;
     if (is_first)
         full_topology_(timings ? &det_ms : nullptr, timings ? &dup_ms : nullptr);
     else
         partial_topology_(timings ? &det_ms : nullptr, timings ? &dup_ms : nullptr);
-
-    if (new_values && !new_values->empty()) {
-        CUDA_CHECK(cudaMemcpy(d_values_ + seeds_before, new_values->data(),
-                   new_values->size() * sizeof(float), cudaMemcpyHostToDevice));
-        h_values_.insert(h_values_.end(), new_values->begin(), new_values->end());
-        have_values_ = true;
-    }
 
     // The triangulation moved, so the cached edge list no longer describes it.
     edges_dirty_ = true;

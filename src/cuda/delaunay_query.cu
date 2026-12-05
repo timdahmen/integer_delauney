@@ -223,6 +223,30 @@ void Delaunay::in_circumsphere(const std::vector<int32_t>& qx,
     }
 }
 
+void Delaunay::in_circumsphere_device(const int32_t* d_qx, const int32_t* d_qy,
+                                      const double* d_qt, int n)
+{
+    if (n <= 0) return;
+    if (n > max_seeds_)
+        throw std::invalid_argument(
+            "in_circumsphere_device: more queries than max_seeds");
+
+    compact_registry_();
+    ensure_csr_();
+    if (next_tid_host_ == 0) {
+        // No triangles: nothing is inside, and nothing was located.
+        CUDA_CHECK(cudaMemset(d_query_mask_, 0, (size_t)n * sizeof(uint8_t)));
+        CUDA_CHECK(cudaMemset(d_query_tid_, 0xFF, (size_t)n * sizeof(int32_t)));
+        return;
+    }
+    // No sync: the answers are read by kernels on the same stream.
+    in_circumsphere_kernel<<<(n + 255) / 256, 256>>>(
+        d_qx, d_qy, d_qt, n, P_, W_det_, H_det_, d_grid_,
+        static_cast<const RawTriangle*>(d_raw_buf_),
+        d_sx_, d_sy_, d_csr_ptr_, d_csr_idx_, N_, d_query_mask_, d_query_tid_);
+    CUDA_CHECK_LAST_ERROR();
+}
+
 void Delaunay::locate(const std::vector<int32_t>& qx,
                       const std::vector<int32_t>& qy,
                       std::vector<int32_t>& out)
