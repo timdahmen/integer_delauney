@@ -122,6 +122,7 @@ Delaunay::Delaunay(int width, int height, int max_seeds,
         CUDA_CHECK(cudaMalloc(&d_scores_,       (size_t)max_seeds * 12 * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_mid_keys_,     (size_t)max_seeds      * sizeof(int64_t)));
         CUDA_CHECK(cudaMalloc(&d_mid_count_,    1                      * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_mid_pix_,      (size_t)max_seeds      * sizeof(int32_t)));
         CUDA_CHECK(cudaMalloc(&d_prior_dist_,   (size_t)max_seeds      * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_sort_alt_,     (size_t)max_seeds * 12 * sizeof(int64_t)));
         CUDA_CHECK(cudaMalloc(&d_query_t_,      (size_t)max_seeds      * sizeof(double)));
@@ -210,6 +211,7 @@ void Delaunay::free_device_buffers_() noexcept
     CUDA_CHECK_NOTHROW(cudaFree(d_dead_));
     CUDA_CHECK_NOTHROW(cudaFree(d_values_));   CUDA_CHECK_NOTHROW(cudaFree(d_scores_));  CUDA_CHECK_NOTHROW(cudaFree(d_score_keys_));
     CUDA_CHECK_NOTHROW(cudaFree(d_mid_keys_)); CUDA_CHECK_NOTHROW(cudaFree(d_mid_count_));
+    CUDA_CHECK_NOTHROW(cudaFree(d_mid_pix_));
     CUDA_CHECK_NOTHROW(cudaFree(d_prior_dist_));
     CUDA_CHECK_NOTHROW(cudaFree(d_sort_alt_)); CUDA_CHECK_NOTHROW(cudaFree(d_num_sel_));
     CUDA_CHECK_NOTHROW(cudaFree(d_occ_)); CUDA_CHECK_NOTHROW(cudaFree(d_error_));
@@ -242,7 +244,7 @@ void Delaunay::free_device_buffers_() noexcept
     d_query_t_ = nullptr; d_query_mask_ = nullptr; d_query_tid_ = nullptr;
     d_score_keys_ = nullptr;
     d_mid_keys_ = nullptr;
-    d_mid_count_ = d_updated_flag_ = d_mask_ = nullptr;
+    d_mid_count_ = d_mid_pix_ = d_updated_flag_ = d_mask_ = nullptr;
     d_stale_ = nullptr;
     d_tri_count_ = d_seed_stage_ = d_remap_ = d_edge_out_ = nullptr;
     d_occ_ = d_error_ = d_sorted_x_ = d_sorted_y_ = d_sort_idx_in_ = d_sort_idx_out_ = nullptr;

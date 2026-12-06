@@ -268,16 +268,15 @@ void Delaunay::edge_scores(double min_length, std::vector<float>& out) const
                cudaMemcpyDeviceToHost));
 }
 
-void Delaunay::select_midpoints(double min_length, int count, float threshold,
-                                std::vector<int32_t>& out) const
+int Delaunay::select_midpoints_core_(double min_length, int count, float threshold,
+                                     int& take) const
 {
+    take = 0;
     ensure_edges_();
-    out.clear();
-    if (n_edges_ == 0 || count <= 0) return;
+    if (n_edges_ == 0 || count <= 0) return 0;
     if (!have_values_)
         throw std::logic_error(
             "select_midpoints needs a value per seed; pass values to insert_deferred");
-
     // No sync between these launches, or before the CUB calls below --
     // all of it (kernels and CUB) runs on the same default stream, so
     // stream ordering already guarantees each step sees the previous
@@ -299,8 +298,8 @@ void Delaunay::select_midpoints(double min_length, int count, float threshold,
 
     int32_t n_eligible = 0;
     CUDA_CHECK(cudaMemcpy(&n_eligible, d_num_sel_, sizeof(int32_t), cudaMemcpyDeviceToHost));
-    if (n_eligible == 0) return;
-    const int take = std::min(count, (int)n_eligible);
+    if (n_eligible == 0) return 0;
+    take = std::min(count, (int)n_eligible);
 
     uint64_t* d_sorted_keys = static_cast<uint64_t*>(d_sort_alt_);
     cub_run(cub_score_sort_, [&](void* t, size_t& b, int64_t n) {
@@ -318,7 +317,7 @@ void Delaunay::select_midpoints(double min_length, int count, float threshold,
     // already waits for all prior work on the stream before transferring.
     int32_t n = 0;
     CUDA_CHECK(cudaMemcpy(&n, d_mid_count_, sizeof(int32_t), cudaMemcpyDeviceToHost));
-    if (n == 0) return;
+    if (n == 0) return 0;
 
     // Sorting by (pixel, rank) puts colliding midpoints together with the
     // best-scoring one first, so uniquing on the pixel keeps a deterministic
@@ -334,6 +333,17 @@ void Delaunay::select_midpoints(double min_length, int count, float threshold,
     int32_t m = 0;
     CUDA_CHECK(cudaMemcpy(&m, d_num_sel_, sizeof(int32_t), cudaMemcpyDeviceToHost));
 
+    return (int)m;
+}
+
+void Delaunay::select_midpoints(double min_length, int count, float threshold,
+                                std::vector<int32_t>& out) const
+{
+    out.clear();
+    int take = 0;
+    const int m = select_midpoints_core_(min_length, count, threshold, take);
+    if (m == 0) return;
+
     std::vector<int64_t> h_keys(m);
     CUDA_CHECK(cudaMemcpy(h_keys.data(), d_mid_keys_, (size_t)m * sizeof(int64_t),
                cudaMemcpyDeviceToHost));
@@ -344,6 +354,41 @@ void Delaunay::select_midpoints(double min_length, int count, float threshold,
         out[(size_t)i * 2]     = (int32_t)(pixel % W_det_) - P_;
         out[(size_t)i * 2 + 1] = (int32_t)(pixel / W_det_) - P_;
     }
+}
+
+__global__
+void decode_midpoints_kernel(const int64_t* __restrict__ keys, int m, int64_t take,
+                             int W_det, int P, int W,
+                             int32_t* __restrict__ out_x, int32_t* __restrict__ out_y,
+                             int32_t* __restrict__ out_pix)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= m) return;
+    const int64_t pixel = keys[i] / take;
+    const int x = (int)(pixel % W_det) - P;
+    const int y = (int)(pixel / W_det) - P;
+    out_x[i] = x;
+    out_y[i] = y;
+    out_pix[i] = y * W + x;
+}
+
+void Delaunay::select_midpoints_device(double min_length, int count, float threshold,
+                                       int32_t* d_x, int32_t* d_y,
+                                       std::vector<int32_t>& keys_out) const
+{
+    keys_out.clear();
+    int take = 0;
+    const int m = select_midpoints_core_(min_length, count, threshold, take);
+    if (m == 0) return;
+
+    decode_midpoints_kernel<<<(m + 255) / 256, 256>>>(
+        static_cast<const int64_t*>(d_mid_keys_), m, (int64_t)take, W_det_, P_, W_,
+        d_x, d_y, d_mid_pix_);
+    CUDA_CHECK_LAST_ERROR();
+
+    keys_out.resize(m);
+    CUDA_CHECK(cudaMemcpy(keys_out.data(), d_mid_pix_, (size_t)m * sizeof(int32_t),
+               cudaMemcpyDeviceToHost));
 }
 
 void Delaunay::get_edges(std::vector<int32_t>& out) const

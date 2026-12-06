@@ -162,6 +162,9 @@ PYBIND11_MODULE(_delauney_cuda, m)
              py::arg("seeds"), py::arg("values") = py::none(),
              "Same as insert_deferred() but returns the timings dict.\n"
              "assign_ms is always 0 here; it is reported by finalise().")
+        .def("insert_deferred_device_timed", &PyDelaunay::insert_deferred_device_timed,
+             py::arg("xs"), py::arg("ys"), py::arg("values"), py::arg("n"),
+             "Same as insert_deferred_device() but returns the timings dict.")
         .def("finalise", &PyDelaunay::finalise,
              py::arg("as_arrays") = false,
              "Assign pixels for everything deferred since the last finalise and\n"
@@ -208,6 +211,16 @@ PYBIND11_MODULE(_delauney_cuda, m)
              "cell at distance zero, so no record of taken positions is "
              "needed -- and midpoints colliding with one another collapse to "
              "the one from the better-scoring edge.")
+        .def("select_midpoints_device", &PyDelaunay::select_midpoints_device,
+             py::arg("min_length"), py::arg("count"), py::arg("threshold"),
+             py::arg("xs"), py::arg("ys"),
+             "select_midpoints() with the positions left on the device.\n\n"
+             "xs and ys are int32 device arrays (__cuda_array_interface__) of at\n"
+             "least `count` entries; the first M receive the selected midpoints'\n"
+             "x and y. Returns the same M pixels as an int32 array of flat\n"
+             "y * width + x keys, in the same order, so a caller that measures\n"
+             "them elsewhere can upload the values and insert with\n"
+             "insert_deferred_device without the positions crossing the bus.")
         .def("in_circumsphere", &PyDelaunay::in_circumsphere,
              py::arg("points"), py::arg("t"),
              "The in-circle predicate lifted out of the plane by t.\n\n"

@@ -285,3 +285,30 @@ def test_in_circumsphere_device_rejects_more_queries_than_max_seeds():
     q = DeviceArray(np.zeros(9, np.int32))
     with pytest.raises(ValueError):
         mesh.in_circumsphere_device(q, q, DeviceArray(np.zeros(9)), 9)
+
+
+def test_select_midpoints_device_matches_the_host_selection():
+    rng = np.random.default_rng(31)
+    pts = scattered(rng, 300)
+    vals = rng.random(len(pts)).astype(np.float32) * 100.0
+    mesh = Delaunay(W, H, MAX_SEEDS, -1)
+    mesh.insert_deferred(pts, vals)
+
+    want = mesh.select_midpoints(2.0, 120)
+    xs = DeviceArray(count=120, dtype=np.int32)
+    ys = DeviceArray(count=120, dtype=np.int32)
+    keys = mesh.select_midpoints_device(2.0, 120, 0.0, xs, ys)
+
+    assert len(keys) == len(want) > 0
+    np.testing.assert_array_equal(xs.read()[:len(keys)], want[:, 0])
+    np.testing.assert_array_equal(ys.read()[:len(keys)], want[:, 1])
+    np.testing.assert_array_equal(keys, want[:, 1] * W + want[:, 0])
+
+
+def test_select_midpoints_device_returns_nothing_when_nothing_is_eligible():
+    rng = np.random.default_rng(32)
+    pts = scattered(rng, 50)
+    mesh = Delaunay(W, H, MAX_SEEDS, -1)
+    mesh.insert_deferred(pts, np.zeros(len(pts), np.float32))
+    xs, ys = DeviceArray(count=10, dtype=np.int32), DeviceArray(count=10, dtype=np.int32)
+    assert len(mesh.select_midpoints_device(2.0, 10, 0.0, xs, ys)) == 0

@@ -52,6 +52,19 @@ public:
         impl_.insert_deferred_device(d_x, d_y, d_v, n, nullptr);
     }
 
+    // insert_deferred_device() that also returns the timings dict.
+    py::dict insert_deferred_device_timed(const py::object& xs, const py::object& ys,
+                                          const py::object& values, int n)
+    {
+        const int32_t* d_x = device_ptr_from_cai<int32_t>(xs, "<i4", n, "xs");
+        const int32_t* d_y = device_ptr_from_cai<int32_t>(ys, "<i4", n, "ys");
+        const float* d_v = values.is_none()
+            ? nullptr : device_ptr_from_cai<float>(values, "<f4", n, "values");
+        InsertTimings t;
+        impl_.insert_deferred_device(d_x, d_y, d_v, n, &t);
+        return _timings_dict(t);
+    }
+
     // In-circumsphere test for n device-resident query points; returns
     // (mask, triangle_ids) as views onto this object's own memory, valid until
     // its next mutating call.
@@ -301,6 +314,25 @@ public:
         if (n > 0)
             std::memcpy(arr.mutable_data(), flat.data(),
                         flat.size() * sizeof(int32_t));
+        return arr;
+    }
+
+    // select_midpoints() with the positions written into the caller's device
+    // arrays (int32 x and y, each at least `count` long); returns the selected
+    // pixels as flat y * width + x keys.
+    py::array_t<int32_t> select_midpoints_device(double min_length, int count,
+                                                 float threshold,
+                                                 const py::object& xs,
+                                                 const py::object& ys) const
+    {
+        std::vector<int32_t> keys;
+        impl_.select_midpoints_device(
+            min_length, count, threshold,
+            device_ptr_from_cai<int32_t>(xs, "<i4", count, "xs"),
+            device_ptr_from_cai<int32_t>(ys, "<i4", count, "ys"), keys);
+        py::array_t<int32_t> arr((py::ssize_t)keys.size());
+        if (!keys.empty())
+            std::memcpy(arr.mutable_data(), keys.data(), keys.size() * sizeof(int32_t));
         return arr;
     }
 

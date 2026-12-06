@@ -205,6 +205,15 @@ public:
     void select_midpoints(double min_length, int count, float threshold,
                           std::vector<int32_t>& out) const;
 
+    //: select_midpoints() with the positions left on the device: the first m
+    //: entries of d_x and d_y receive the image coordinates, in the order the
+    //: host form reports them, and the same pixels come back as y * width + x.
+    //: Both arrays must hold at least `count` entries. The caller needs only
+    //: the keys (to look the values up) and uploads the values itself.
+    void select_midpoints_device(double min_length, int count, float threshold,
+                                 int32_t* d_x, int32_t* d_y,
+                                 std::vector<int32_t>& keys_out) const;
+
     // The seed positions in insertion order, as flat (x0, y0, x1, y1, ...),
     // and the scalar field beside them. The mesh holds both, so a caller has
     // no reason to keep a second copy that could disagree with it.
@@ -373,6 +382,7 @@ private:
     float*   d_scores_ = nullptr;      // (3 * max triangles) one per edge
     int64_t* d_mid_keys_ = nullptr;    // (max_seeds) packed midpoint pixel + edge index
     int32_t* d_mid_count_ = nullptr;   // (1)
+    int32_t* d_mid_pix_ = nullptr;     // (max_seeds) selected midpoints as y * width + x
     float*   d_prior_dist_ = nullptr;  // (max_seeds) nearest_prior_distance() output
     // ---- seed registry on the device ----
     int32_t* d_occ_ = nullptr;         // (W*H) 0 free, 1 + id at a seed, -1 claimed by the batch in flight
@@ -506,6 +516,10 @@ private:
     void download_registry_(std::vector<RawTriangle>& tris,
                             std::vector<uint8_t>& dead) const;
     void ensure_edges_() const;
+    // select_midpoints' selection, left in d_mid_keys_ as packed (pixel, rank)
+    // keys; returns how many, and the packing stride in `take`.
+    int select_midpoints_core_(double min_length, int count, float threshold,
+                               int& take) const;
     // build_outputs_()'s per-triangle vertex ids, translated through
     // sorted_rank(), downloading the registry (download_registry_) to do
     // it host-side.
